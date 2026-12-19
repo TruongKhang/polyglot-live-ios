@@ -1,0 +1,471 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { launchCdpSession } from './helpers/cdp-harness.mjs';
+import { PcmResampler } from '../www/js/audio-capture.js';
+import { createPolyglotBridge } from '../www/js/native-bridge.js';
+
+const MOCK_BROWSER_HARNESS_SCRIPT = `
+(() => {
+  window.__openedUrls = [];
+  window.__exportedFiles = [];
+  window.__mockLiveSockets = [];
+
+  window.open = (url) => {
+    window.__openedUrls.push(String(url));
+    return null;
+  };
+
+  const origCreateObjectURL = URL.createObjectURL.bind(URL);
+  URL.createObjectURL = (blob) => {
+    if (blob && typeof blob.text === 'function') {
+      blob.text().then(content => {
+        window.__exportedFiles.push({ type: blob.type, size: blob.size, content });
+      }).catch(() => {});
+    }
+    return origCreateObjectURL(blob);
+  };
+
+  class MockLiveWebSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.bufferedAmount = 0;
+      this.binaryType = 'arraybuffer';
+      this.sent = [];
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      window.__mockLiveSockets.push(this);
+      setTimeout(() => {
+        if (this.readyState !== 0) return;
+        this.readyState = 1;
+        this.onopen?.({});
+      }, 15);
+    }
+
+    send(data) {
+      if (typeof data === 'string') {
+        let parsed = null;
+        try { parsed = JSON.parse(data); } catch {}
+        this.sent.push(parsed || data);
+        if (parsed && parsed.setup) {
+          setTimeout(() => {
+            if (this.readyState === 1) {
+              this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+            }
+          }, 15);
+        }
+      } else {
+        this.sent.push({ binaryByteLength: data?.byteLength || 0 });
+      }
+    }
+
+    emitServerMessage(obj) {
+      if (this.readyState === 1) {
+        this.onmessage?.({ data: JSON.stringify(obj) });
+      }
+    }
+
+    close(code = 1000, reason = '') {
+      if (this.readyState >= 2) return;
+      this.readyState = 3;
+      setTimeout(() => this.onclose?.({ code, reason }), 5);
+    }
+  }
+
+  MockLiveWebSocket.CONNECTING = 0;
+  MockLiveWebSocket.OPEN = 1;
+  MockLiveWebSocket.CLOSING = 2;
+  MockLiveWebSocket.CLOSED = 3;
+  window.WebSocket = MockLiveWebSocket;
+})();
+`;
+
+test('PcmResampler downsamples 44.1 kHz and 48 kHz hardware rates cleanly to 16 kHz', () => {
+  const resampler48 = new PcmResampler(48000, 16000);
+  const input48 = new Int16Array(4800);
+  for (let i = 0; i < input48.length; i++) {
+    input48[i] = Math.round(10000 * Math.sin((2 * Math.PI * 1000 * i) / 48000));
+  }
+  const out16From48 = resampler48.process(input48);
+  assert.equal(out16From48.length, 1600);
+  assert.ok(out16From48.some(v => Math.abs(v) > 5000));
+
+  const resampler44 = new PcmResampler(44100, 16000);
+  const input44 = new Int16Array(4410);
+  for (let i = 0; i < input44.length; i++) {
+    input44[i] = Math.round(8000 * Math.sin((2 * Math.PI * 500 * i) / 44100));
+  }
+  const out16From44 = resampler44.process(input44);
+  assert.ok(out16From44.length >= 1599 && out16From44.length <= 1601);
+  resampler44.reset();
+  assert.equal(resampler44.phase, 0);
+});
+
+test('native-bridge handles iOS audioInterruption events cleanly', async () => {
+  const listeners = new Map();
+  const audioSessionConfigs = [];
+  const idleStates = [];
+  const nativePlugin = {
+    addListener(event, cb) {
+      listeners.set(event, cb);
+      return { remove() { listeners.delete(event); } };
+    },
+    async configureAudioSession(opts) {
+      audioSessionConfigs.push(opts);
+      return { ok: true };
+    },
+    async setIdleTimerDisabled({ disabled }) {
+      idleStates.push(disabled);
+      return { ok: true };
+    },
+    async saveSecret() { return { ok: true }; },
+    async loadSecret() { return { value: null }; },
+    async deleteSecret() { return { ok: true }; },
+  };
+
+  const bridge = createPolyglotBridge({ nativePlugin });
+  const events = [];
+  bridge.onEvent(e => events.push(e));
+  await bridge.settings();
+
+  listeners.get('audioInterruption')?.({ type: 'began', shouldResume: false });
+  listeners.get('audioInterruption')?.({ type: 'ended', shouldResume: true });
+  listeners.get('audioRouteChange')?.({ reason: 'oldDeviceUnavailable' });
+
+  assert.deepEqual(events.map(e => [e.type, e.phase || e.reason]), [
+    ['audio-interruption', 'began'],
+    ['audio-interruption', 'ended'],
+    ['audio-route-change', 'oldDeviceUnavailable'],
+  ]);
+  await bridge.pin(true);
+  assert.equal(idleStates.at(-1), true);
+  bridge.dispose();
+});
+
+test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async () => {
+  const summaryAttemptModels = [];
+  const translateRequests = [];
+
+  const session = await launchCdpSession({
+    initScripts: [MOCK_BROWSER_HARNESS_SCRIPT],
+  });
+
+  const CORS_HEADERS = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': '*',
+  };
+
+  try {
+    await session.setFetchInterceptor(
+      [
+        { urlPattern: 'https://generativelanguage.googleapis.com/*', requestStage: 'Request' },
+      ],
+      async ({ request }) => {
+        const url = request.url;
+        if (request.method === 'OPTIONS') {
+          return {
+            status: 204,
+            headers: CORS_HEADERS,
+            body: '',
+          };
+        }
+        if (request.method === 'GET' && /\/v1beta\/models\/[^/?]+$/.test(url)) {
+          return {
+            status: 200,
+            headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+            body: { name: 'models/gemini-3.5-flash-lite' },
+          };
+        }
+
+        if (url.includes(':streamGenerateContent?alt=sse')) {
+          const payload = JSON.parse(request.postData || '{}');
+          const userPayload = JSON.parse(payload.contents?.[0]?.parts?.[0]?.text || '{}');
+          translateRequests.push({ url, userPayload });
+          const speech = String(userPayload.currentSpeech || '');
+          let translated = 'Translated line.';
+          if (speech.includes('오늘 회의를 시작할게요')) {
+            translated = "Let us start today's meeting.";
+          } else if (speech.includes('지금 바로 확인할게요')) {
+            translated = 'I will check right away.';
+          } else if (speech.includes('Xin chào mọi người')) {
+            translated = '여러분 안녕하세요.';
+          }
+          const sse = [
+            `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: translated }] }, finishReason: 'STOP' }] })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join('');
+          return {
+            status: 200,
+            headers: { ...CORS_HEADERS, 'content-type': 'text/event-stream; charset=utf-8' },
+            body: sse,
+          };
+        }
+
+        if (url.includes(':generateContent')) {
+          const match = /models\/([^:]+):generateContent/.exec(url);
+          const modelName = decodeURIComponent(match?.[1] || '');
+          summaryAttemptModels.push(modelName);
+          if (summaryAttemptModels.length <= 2) {
+            return {
+              status: 503,
+              headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+              body: { error: { message: 'Model temporarily overloaded' } },
+            };
+          }
+          return {
+            status: 200,
+            headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+            body: {
+              candidates: [{
+                content: {
+                  parts: [{
+                    text: JSON.stringify({
+                      title: 'Project Kickoff Sync',
+                      overview: "Team aligned on today's meeting and follow-up check.",
+                      keyPoints: ['Started the meeting', 'Confirmed immediate check'],
+                      actionItems: ['Share status after checking'],
+                    }),
+                  }],
+                },
+              }],
+            },
+          };
+        }
+
+        return null;
+      },
+    );
+
+    await session.navigate();
+    await session.waitFor('document.querySelectorAll("#source-language option").length > 1');
+
+    // 1. Verify all required DOM IDs and idle launch (no auto-start).
+    const initialCheck = await session.eval(`(() => {
+      const ids = [
+        'nav-live', 'nav-history', 'new-session', 'source-language', 'target-language',
+        'swap-languages', 'focus-button', 'pin-button', 'export-format', 'export-button',
+        'demo-button', 'record-button', 'end-button', 'connection-button', 'transcript-scroll',
+        'transcript', 'summary-view', 'summary-cards', 'history-view', 'settings-dialog',
+        'new-dialog', 'sidebar', 'sidebar-toggle', 'sidebar-backdrop'
+      ];
+      const missing = ids.filter(id => !document.getElementById(id));
+      const bodyText = document.body.innerText;
+      return {
+        missing,
+        capturing: document.body.classList.contains('capturing'),
+        recordLabel: document.querySelector('#record-button span')?.textContent,
+        endHidden: document.getElementById('end-button')?.hidden,
+        hasWindowsCopy: /Windows encryption|Windows Settings/i.test(document.documentElement.innerHTML),
+        badgeText: document.getElementById('connection-badge')?.textContent,
+        hasBodyText: bodyText.length > 20,
+      };
+    })()`);
+
+    assert.deepEqual(initialCheck.missing, []);
+    assert.equal(initialCheck.capturing, false);
+    assert.equal(initialCheck.recordLabel, 'Start listening');
+    assert.equal(initialCheck.endHidden, true);
+    assert.equal(initialCheck.hasWindowsCopy, false);
+    assert.match(initialCheck.badgeText, /Setup needed/);
+
+    // 2. Settings dialog: Get free key links + Save & test + encrypted storage check (zero plaintext).
+    await session.click('#connection-button');
+    await session.waitFor('document.getElementById("settings-dialog").open === true');
+
+    await session.click('[data-key-provider="gemini"]');
+    await session.click('[data-key-provider="groq"]');
+    await session.click('[data-key-provider="deepgram"]');
+    const openedUrls = await session.eval('window.__openedUrls');
+    assert.deepEqual(openedUrls, [
+      'https://aistudio.google.com/apikey',
+      'https://console.groq.com/keys',
+      'https://console.deepgram.com/',
+    ]);
+
+    const secretGeminiKey = 'AIzaSyTestWorkflowKey_987654321';
+    await session.type('#gemini-key', secretGeminiKey);
+    await session.click('#test-button');
+    await session.waitFor('/Gemini Live streaming \\+ Gemini translation are working\\./.test(document.getElementById("settings-status").textContent)');
+    await session.click('#close-settings');
+    await session.waitFor('document.getElementById("settings-dialog").open === false');
+
+    const storageAudit = await session.eval(`(async () => {
+      const lsDump = JSON.stringify(Object.entries(localStorage));
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('polyglot-live-db', 1);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const records = await new Promise((resolve, reject) => {
+        const tx = db.transaction('keystore', 'readonly');
+        const req = tx.objectStore('keystore').getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+      const encRecord = records.find(r => r.id === 'encrypted-keys');
+      const keyEntry = records.find(r => r.id === 'aes-gcm-key');
+      return {
+        lsDump,
+        hasEncryptedPayload: Boolean(encRecord?.payload?.iv && encRecord?.payload?.ciphertext),
+        serializedRecords: JSON.stringify(records),
+        cryptoKeyExtractable: keyEntry?.key?.extractable,
+      };
+    })()`);
+
+    assert.equal(storageAudit.lsDump.includes(secretGeminiKey), false, 'plaintext API key must never appear in localStorage');
+    assert.equal(storageAudit.hasEncryptedPayload, true, 'encrypted AES-GCM payload must exist in IndexedDB');
+    assert.equal(storageAudit.serializedRecords.includes(secretGeminiKey), false, 'plaintext API key must never appear in IndexedDB');
+    assert.equal(storageAudit.cryptoKeyExtractable, false, 'WebCrypto AES-GCM key must be non-extractable');
+
+    // 3. Start listening -> live interim & final captions -> translation.
+    await session.click('#record-button');
+    await session.waitFor('document.body.classList.contains("capturing") && window.__mockLiveSockets.length >= 2');
+    const firstSocketIdx = await session.eval('window.__mockLiveSockets.length - 1');
+
+    await session.eval(`(() => {
+      const sock = window.__mockLiveSockets[${firstSocketIdx}];
+      sock.emitServerMessage({ serverContent: { interimInputTranscription: { text: '오늘 회의를' } } });
+      sock.emitServerMessage({ serverContent: { inputTranscription: { text: '오늘 회의를 시작할게요.', finished: true } } });
+    })()`);
+
+    await session.waitFor(`(() => {
+      const rows = [...document.querySelectorAll('#transcript .caption-row')];
+      return rows.some(r => r.querySelector('.source-text')?.textContent.includes('오늘 회의를 시작할게요.') && r.querySelector('.translation-text')?.textContent.includes("Let us start today's meeting."));
+    })()`);
+
+    // 4. Pause auto-flushes buffered interim speech and translates it.
+    await session.eval(`(() => {
+      const sock = window.__mockLiveSockets[${firstSocketIdx}];
+      sock.emitServerMessage({ serverContent: { interimInputTranscription: { text: '지금 바로 확인할게요.' } } });
+    })()`);
+    await session.waitFor(`(() => {
+      return [...document.querySelectorAll('#transcript .source-text')].some(el => el.textContent.includes('지금 바로 확인할게요.'));
+    })()`);
+
+    await session.click('#record-button'); // Pause
+    await session.waitFor('document.body.classList.contains("paused") && document.querySelector("#record-button span").textContent === "Resume"');
+
+    const sentAudioStreamEnd = await session.eval(`window.__mockLiveSockets[${firstSocketIdx}].sent.some(m => m?.realtimeInput?.audioStreamEnd === true)`);
+    assert.equal(sentAudioStreamEnd, true);
+
+    await session.waitFor(`(() => {
+      return [...document.querySelectorAll('#transcript .translation-text')].some(el => el.textContent.includes('I will check right away.'));
+    })()`);
+
+    // 5. Resume -> returns to active capturing state (reusing open socket).
+    await session.click('#record-button'); // Resume
+    await session.waitFor('document.body.classList.contains("capturing") && document.querySelector("#record-button span").textContent === "Pause"');
+
+    // 6. Live Spoken/Target language switching and Swap.
+    await session.select('#source-language', 'ko');
+    await session.waitFor('document.getElementById("source-label").textContent === "Korean"');
+    await session.select('#target-language', 'vi');
+    await session.waitFor('document.getElementById("target-label").textContent === "Vietnamese" && document.getElementById("swap-languages").disabled === false');
+
+    const countBeforeSwap = await session.eval('window.__mockLiveSockets.length');
+    await session.click('#swap-languages');
+    await session.waitFor(`document.getElementById("source-language").value === "vi" && document.getElementById("target-language").value === "ko" && window.__mockLiveSockets.length >= ${countBeforeSwap + 1} && window.__mockLiveSockets.at(-1).readyState === 1`);
+
+    const activeSocketIdx = await session.eval('window.__mockLiveSockets.length - 1');
+    await session.eval(`(() => {
+      const sock = window.__mockLiveSockets[${activeSocketIdx}];
+      sock.emitServerMessage({ serverContent: { inputTranscription: { text: 'Xin chào mọi người.', finished: true } } });
+    })()`);
+    await session.waitFor(`(() => {
+      return [...document.querySelectorAll('#transcript .translation-text')].some(el => el.textContent.includes('여러분 안녕하세요.'));
+    })()`);
+
+    // 7. Presentation view toggle.
+    await session.click('#focus-button');
+    const presentationCheck = await session.eval(`(() => {
+      const sourceCell = document.querySelector('#transcript .source-cell');
+      return {
+        isPresentation: document.body.classList.contains('presentation'),
+        focusLabel: document.querySelector('#focus-button span')?.textContent,
+        sourceHidden: sourceCell ? getComputedStyle(sourceCell).display === 'none' : false,
+      };
+    })()`);
+    assert.equal(presentationCheck.isPresentation, true);
+    assert.equal(presentationCheck.focusLabel, 'Bilingual view');
+    assert.equal(presentationCheck.sourceHidden, true);
+
+    // Also test visibilitychange auto-pause while active!
+    await session.eval(`(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    })()`);
+    await session.waitFor('document.body.classList.contains("paused")');
+    await session.eval(`(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    })()`);
+
+    await session.click('#focus-button'); // back to Bilingual view
+
+    // 8. End -> History save -> Gemini Summary (with 503 retry x2 + model fallback) -> View full script.
+    await session.click('#end-button');
+    await session.waitFor('!document.getElementById("summary-view").hidden && !document.getElementById("summary-cards").hidden');
+
+    const summaryState = await session.eval(`(() => ({
+      title: document.getElementById('summary-title').textContent,
+      overview: document.getElementById('summary-overview').textContent,
+      points: [...document.querySelectorAll('#summary-points li')].map(li => li.textContent),
+      actions: [...document.querySelectorAll('#summary-actions li')].map(li => li.textContent),
+    }))()`);
+
+    assert.equal(summaryState.title, 'Project Kickoff Sync');
+    assert.match(summaryState.overview, /Team aligned/);
+    assert.deepEqual(summaryState.points, ['Started the meeting', 'Confirmed immediate check']);
+    assert.deepEqual(summaryState.actions, ['Share status after checking']);
+    assert.deepEqual(summaryAttemptModels, ['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash']);
+
+    // View full script
+    await session.click('#toggle-script-button');
+    await session.waitFor('!document.getElementById("summary-script-panel").hidden');
+    const scriptRows = await session.eval('document.querySelectorAll("#summary-script-list .caption-row").length');
+    assert.ok(scriptRows >= 2);
+
+    // Export TXT, SRT, JSON from Summary
+    await session.select('#summary-export-format', 'txt');
+    await session.click('#summary-export-button');
+    await session.select('#summary-export-format', 'srt');
+    await session.click('#summary-export-button');
+    await session.select('#summary-export-format', 'json');
+    await session.click('#summary-export-button');
+    await session.waitFor('window.__exportedFiles.length === 3');
+    const exports = await session.eval('window.__exportedFiles');
+    assert.match(exports[0].content, /POLYGLOT LIVE/);
+    assert.match(exports[1].content, /00:00:/);
+    assert.equal(JSON.parse(exports[2].content).app, 'Polyglot Live');
+
+    // 9. History view: search across title, summary, transcript, and language + delete.
+    await session.click('#nav-history');
+    await session.waitFor('!document.getElementById("history-view").hidden');
+    assert.equal(await session.eval('document.getElementById("history-count").textContent'), '1');
+
+    for (const query of ['Project Kickoff', 'Team aligned', '오늘 회의를', 'Vietnamese', 'Korean']) {
+      await session.type('#history-search', query);
+      const count = await session.eval('document.querySelectorAll("#history-list .history-card").length');
+      assert.equal(count, 1, `expected history search "${query}" to match 1 item`);
+    }
+
+    await session.type('#history-search', 'no-such-match-xyz');
+    assert.equal(await session.eval('document.querySelectorAll("#history-list .history-card").length'), 0);
+    assert.equal(await session.eval('document.getElementById("history-empty").hidden'), false);
+
+    await session.type('#history-search', '');
+    await session.click('.history-delete-btn');
+    await session.waitFor('document.getElementById("history-count").textContent === "0"');
+    assert.equal(await session.eval('document.getElementById("history-empty").hidden'), false);
+
+    assert.deepEqual(session.consoleErrors, []);
+    assert.deepEqual(session.pageErrors, []);
+  } finally {
+    await session.close();
+  }
+});

@@ -1,0 +1,1667 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import {
+  LANGUAGES,
+  BCP47_LANGUAGES,
+  STT_PROVIDERS,
+  DEFAULT_GEMINI_MODEL,
+  TRANSLATION_FALLBACK_MODELS,
+  GEMINI_LIVE_STT_MODEL,
+  ModelHealthTracker,
+  translationModelForAttempt,
+  toBcp47,
+  toIso6391,
+  normalizeLanguageTag,
+  bytesToBase64,
+  base64ToBytes,
+  filterNonSpeechTranscript,
+  mergeTranscript,
+  findLiveSentenceSplit,
+  normalizeSettings,
+  splitBySpeaker,
+  parseSSE,
+  fastThinkingConfig,
+  buildGenerationConfig,
+  looksLikeContinuation,
+  parseRefinedTranslationStream,
+  parseBilingualStream,
+  translate,
+  transcribeAndTranslateWithGemini,
+  transcribeWithGemini,
+  transcribeWithGroq,
+  TranslationQueue,
+  summarizeConversation,
+  exportTranscript,
+} from '../www/js/core.js';
+import { SpeechSession } from '../www/js/speech.js';
+import { encodeWav } from '../www/js/vad.js';
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function makeSpeechPcm(durationMs = 500, amplitude = 12000, sampleRate = 16000) {
+  const samples = Math.round((durationMs / 1000) * sampleRate);
+  const bytes = new Uint8Array(samples * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < samples; i++) {
+    const value = Math.round(amplitude * Math.sin((2 * Math.PI * 1000 * i) / sampleRate));
+    view.setInt16(i * 2, value, true);
+  }
+  return bytes;
+}
+
+function makeSilencePcm(durationMs = 950, sampleRate = 16000) {
+  return new Uint8Array(Math.round((durationMs / 1000) * sampleRate) * 2);
+}
+
+function fakeStream(events) {
+  return new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization', () => {
+  assert.equal(Object.keys(LANGUAGES).length, 34);
+  assert.equal(Object.keys(BCP47_LANGUAGES).length, 34);
+  for (const code of Object.keys(LANGUAGES)) {
+    assert.ok(BCP47_LANGUAGES[code], `missing BCP-47 mapping for ${code}`);
+    assert.equal(toBcp47(code), BCP47_LANGUAGES[code]);
+  }
+  assert.equal(toBcp47('auto'), '');
+  assert.equal(toBcp47('unknown'), '');
+  assert.equal(toIso6391('zh-TW'), 'zh');
+  assert.equal(toIso6391('fil'), 'tl');
+  assert.equal(toIso6391('ko-KR'), 'ko');
+  assert.equal(toIso6391('auto'), '');
+  assert.equal(normalizeLanguageTag('Chinese'), 'zh');
+  assert.equal(normalizeLanguageTag('Tagalog'), 'fil');
+  assert.equal(normalizeLanguageTag('Korean'), 'ko');
+  assert.equal(normalizeLanguageTag('zh-TW'), 'zh-TW');
+  assert.equal(normalizeLanguageTag('', 'auto'), 'auto');
+
+  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini', 'groq', 'deepgram']);
+
+  assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
+    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', remember: true, refineContext: true,
+  });
+  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', liveInterval: '0', noiseMode: 'raw-dialogue', remember: false, refineContext: false });
+  assert.deepEqual(valid, {
+    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', liveInterval: 0, noiseMode: 'raw-dialogue', remember: false, refineContext: false,
+  });
+  assert.equal(normalizeSettings({ liveInterval: 1500 }).liveInterval, 1500);
+  assert.equal(normalizeSettings({ liveInterval: 5000 }).liveInterval, 5000);
+  assert.equal(translationModelForAttempt('gemini-3.5-flash-lite', 2), 'gemini-2.5-flash-lite');
+});
+
+test('bytesToBase64 and base64ToBytes handle >153 KB buffers without stack overflow', () => {
+  const size = 160 * 1024 + 17;
+  const src = new Uint8Array(size);
+  for (let i = 0; i < size; i++) src[i] = (i * 31 + 7) & 0xff;
+  const b64 = bytesToBase64(src);
+  assert.equal(typeof b64, 'string');
+  assert.ok(b64.length > 200000);
+  const decoded = base64ToBytes(b64);
+  assert.equal(decoded.byteLength, src.byteLength);
+  assert.deepEqual(decoded, src);
+  assert.equal(bytesToBase64(new Uint8Array(0)), '');
+  assert.equal(base64ToBytes('').byteLength, 0);
+});
+
+test('looksLikeContinuation detects split clauses and mid-sentence breaks', () => {
+  assert.equal(looksLikeContinuation('오늘 회의에서 새 디자인을', '발표하지 않기로 했어요.'), true);
+  assert.equal(looksLikeContinuation('We met yesterday.', 'and talked about it'), true);
+  assert.equal(looksLikeContinuation('We met yesterday.', ', right?'), true);
+  assert.equal(looksLikeContinuation('We met yesterday.', 'Today is different.'), false);
+  assert.equal(looksLikeContinuation('', 'Hello.'), false);
+});
+
+test('parseRefinedTranslationStream streams CURRENT cleanly, extracts valid REFINE lines, and falls back to plain text', () => {
+  const validIds = new Set(['seg-1', 'seg-2']);
+  assert.deepEqual(parseRefinedTranslationStream('CUR', validIds, false), { text: '', refinements: [] });
+  assert.deepEqual(parseRefinedTranslationStream('CURRENT: Hello world\nREF', validIds, false), {
+    text: 'Hello world',
+    refinements: [],
+  });
+  assert.deepEqual(
+    parseRefinedTranslationStream(
+      'CURRENT: we decided not to present it.\nREFINE seg-1: At today’s meeting, regarding the new design,\nREFINE unknown-id: ignored\nREFINE seg-2: updated',
+      validIds,
+      true,
+    ),
+    {
+      text: 'we decided not to present it.',
+      refinements: [
+        { id: 'seg-1', text: 'At today’s meeting, regarding the new design,' },
+        { id: 'seg-2', text: 'updated' },
+      ],
+    },
+  );
+  assert.deepEqual(parseRefinedTranslationStream('Plain translation fallback', validIds, true), {
+    text: 'Plain translation fallback',
+    refinements: [],
+  });
+});
+
+test('translate with refineContext sends recentChunks and emits both streamed deltas and refinements in one call', async () => {
+  const deltas = [];
+  let refinements = [];
+  let sentPayload = null;
+  let calls = 0;
+
+  const text = await translate({
+    text: '발표하지 않기로 했어요.',
+    source: 'ko',
+    target: 'en',
+    refineContext: true,
+    recentChunks: [
+      { id: 'c-1', original: '오늘 회의에서 새 디자인을', translation: 'The new design at today’s meeting' },
+    ],
+    key: 'gem-key',
+    onDelta: val => deltas.push(val),
+    onRefinements: items => { refinements = items; },
+    fetchImpl: async (_url, options) => {
+      calls++;
+      sentPayload = JSON.parse(JSON.parse(options.body).contents[0].parts[0].text);
+      return fakeStream([
+        { candidates: [{ content: { parts: [{ text: 'CURRENT: we decided ' }] } }] },
+        { candidates: [{ content: { parts: [{ text: 'not to present it.\nREFINE c-1: At today’s meeting, the new design' }] }, finishReason: 'STOP' }] },
+      ]);
+    },
+  });
+
+  assert.equal(calls, 1);
+  assert.equal(sentPayload.continuesPrevious, true);
+  assert.equal(sentPayload.recentChunks.length, 1);
+  assert.equal(text, 'we decided not to present it.');
+  assert.deepEqual(deltas, ['we decided ', 'we decided not to present it.']);
+  assert.deepEqual(refinements, [{ id: 'c-1', text: 'At today’s meeting, the new design' }]);
+});
+
+test('mergeTranscript handles cumulative updates and incremental deltas without duplication', () => {
+  assert.equal(mergeTranscript('', 'Hello'), 'Hello');
+  assert.equal(mergeTranscript('Hello', 'Hello world'), 'Hello world');
+  assert.equal(mergeTranscript('Hello', ' world'), 'Hello world');
+  assert.equal(mergeTranscript('Hello', ''), 'Hello');
+});
+
+test('speaker boundaries and language changes preserve spoken content', () => {
+  const result = splitBySpeaker({
+    transcript: 'Hello world. Xin chào!',
+    words: [
+      { word: 'hello', punctuated_word: 'Hello', speaker: 0, language: 'en', start: 0, end: 0.3 },
+      { word: 'world', punctuated_word: 'world.', speaker: 0, language: 'en', start: 0.4, end: 0.8 },
+      { word: 'xin', punctuated_word: 'Xin', speaker: 1, language: 'vi', start: 1, end: 1.2 },
+      { word: 'chào', punctuated_word: 'chào!', speaker: 1, language: 'vi', start: 1.3, end: 1.6 },
+    ],
+  });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].text, 'Hello world.');
+  assert.equal(result[1].text, 'Xin chào!');
+  assert.equal(result[1].speaker, 1);
+  assert.equal(result[1].start, 1);
+  assert.equal(result[1].end, 1.6);
+  assert.equal(splitBySpeaker({ transcript: '你好', words: [{ word: '你' }, { word: '好' }] })[0].text, '你好');
+});
+
+test('parseSSE supports both ReadableStream.getReader() and Symbol.asyncIterator across UTF-8 and CRLF splits', async () => {
+  const bytes = new TextEncoder().encode(': ping\r\n\r\nevent: message\r\ndata: {"candidates":[{"content":{"parts":[{"text":"안녕 🌍"}]}}]}\r\n\r\ndata: [DONE]\r\n\r\n');
+
+  async function* chunks() {
+    for (const byte of bytes) yield Uint8Array.of(byte);
+  }
+  const asyncIterEvents = [];
+  for await (const event of parseSSE(chunks())) asyncIterEvents.push(event);
+  assert.equal(asyncIterEvents.length, 1);
+  assert.equal(asyncIterEvents[0].candidates[0].content.parts[0].text, '안녕 🌍');
+
+  const readableStream = new ReadableStream({
+    start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    },
+  });
+  // Ensure getReader() path is exercised (without Symbol.asyncIterator interfering).
+  const readerOnlyBody = { getReader: () => readableStream.getReader() };
+  const readerEvents = [];
+  for await (const event of parseSSE(readerOnlyBody)) readerEvents.push(event);
+  assert.equal(readerEvents.length, 1);
+  assert.equal(readerEvents[0].candidates[0].content.parts[0].text, '안녕 🌍');
+});
+
+test('Gemini translation streams deltas, ignores thought parts, and uses source hint + bounded context', async () => {
+  const deltas = [];
+  let capturedUrl = '';
+  let capturedBody = null;
+  const result = await translate({
+    text: '안녕하세요',
+    source: 'ko',
+    target: 'en',
+    key: 'test-gemini-key',
+    model: 'gemini-3.5-flash-lite',
+    context: ['1', '2', '3', '4', '5', '6'],
+    onDelta: value => deltas.push(value),
+    fetchImpl: async (url, options) => {
+      capturedUrl = url;
+      capturedBody = JSON.parse(options.body);
+      assert.equal(options.headers['x-goog-api-key'], 'test-gemini-key');
+      return fakeStream([
+        { candidates: [{ content: { parts: [{ text: 'thinking...', thought: true }] } }] },
+        { candidates: [{ content: { parts: [{ text: 'Hel' }] } }] },
+        { candidates: [{ content: { parts: [{ text: 'lo' }] }, finishReason: 'STOP' }] },
+      ]);
+    },
+  });
+  assert.equal(capturedUrl, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse');
+  assert.equal(result, 'Hello');
+  assert.deepEqual(deltas, ['Hel', 'Hello']);
+  assert.deepEqual(capturedBody.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+  assert.match(capturedBody.systemInstruction.parts[0].text, /English/);
+  assert.match(capturedBody.systemInstruction.parts[0].text, /Korean/);
+  assert.deepEqual(JSON.parse(capturedBody.contents[0].parts[0].text).previousSpeech, ['2', '3', '4', '5', '6']);
+});
+
+test('fastThinkingConfig and buildGenerationConfig match each model family constraints', () => {
+  assert.deepEqual(fastThinkingConfig('gemini-3.6-flash'), { thinkingLevel: 'MINIMAL' });
+  assert.deepEqual(fastThinkingConfig('gemini-3.5-flash-lite'), { thinkingLevel: 'MINIMAL' });
+  assert.deepEqual(fastThinkingConfig('gemini-3.8-flash'), { thinkingLevel: 'LOW' });
+  assert.deepEqual(fastThinkingConfig('gemini-4-hydrogen'), { thinkingLevel: 'LOW' });
+  assert.deepEqual(fastThinkingConfig('gemini-2.5-flash'), { thinkingBudget: 0 });
+  assert.equal(fastThinkingConfig('gemini-unknown'), undefined);
+
+  assert.deepEqual(buildGenerationConfig('gemini-3.6-flash', { maxOutputTokens: 1024 }), {
+    maxOutputTokens: 1024,
+    thinkingConfig: { thinkingLevel: 'MINIMAL' },
+  });
+  assert.deepEqual(buildGenerationConfig('gemini-3.8-flash', { maxOutputTokens: 1024 }), {
+    maxOutputTokens: 1024,
+    thinkingConfig: { thinkingLevel: 'LOW' },
+  });
+  assert.deepEqual(buildGenerationConfig('gemini-4-hydrogen', { maxOutputTokens: 1024 }), {
+    maxOutputTokens: 1024,
+    thinkingConfig: { thinkingLevel: 'LOW' },
+  });
+  assert.deepEqual(buildGenerationConfig('gemini-3.5-flash-lite', { maxOutputTokens: 1024 }), {
+    temperature: 0,
+    maxOutputTokens: 1024,
+    thinkingConfig: { thinkingLevel: 'MINIMAL' },
+  });
+  assert.deepEqual(buildGenerationConfig('gemini-2.5-flash', { maxOutputTokens: 1024 }), {
+    temperature: 0,
+    maxOutputTokens: 1024,
+    thinkingConfig: { thinkingBudget: 0 },
+  });
+});
+
+test('parseBilingualStream handles partial markers, bilingual output, and EMPTY silence', () => {
+  assert.deepEqual(parseBilingualStream('EMPTY', 'auto', true), { empty: true, language: '', text: '', translation: '' });
+  assert.deepEqual(parseBilingualStream('LANG: ko\nORIG: 안녕하세요\nTR', 'auto', false), {
+    empty: false, language: 'ko', text: '안녕하세요', translation: '',
+  });
+  assert.deepEqual(parseBilingualStream('LANG: ko\nORIG: 안녕하세요\nTRANS: Xin ch', 'auto', false), {
+    empty: false, language: 'ko', text: '안녕하세요', translation: 'Xin ch',
+  });
+  assert.deepEqual(parseBilingualStream('```text\nLANG: ko\nORIG: 안녕하세요\nTRANS: Xin chào\n```', 'auto', true), {
+    empty: false, language: 'ko', text: '안녕하세요', translation: 'Xin chào',
+  });
+});
+
+test('transcribeAndTranslateWithGemini streams original and translated text in one call', async () => {
+  const wav = encodeWav(makeSpeechPcm(400));
+  const updates = [];
+  let calls = 0;
+  const result = await transcribeAndTranslateWithGemini({
+    wav,
+    source: 'ko',
+    target: 'vi',
+    context: ['이전 말'],
+    model: 'gemini-3.5-flash-lite',
+    key: 'gem-key',
+    onUpdate: state => updates.push({ ...state }),
+    fetchImpl: async (url, options) => {
+      calls++;
+      assert.match(url, /gemini-3\.5-flash-lite:streamGenerateContent\?alt=sse$/);
+      const body = JSON.parse(options.body);
+      assert.equal(body.contents[0].parts[0].inlineData.mimeType, 'audio/wav');
+      assert.deepEqual(body.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+      return fakeStream([
+        { candidates: [{ content: { parts: [{ text: 'LANG: ko\nORIG: 안녕' }] } }] },
+        { candidates: [{ content: { parts: [{ text: '하세요\nTRANS: Xin ' }] } }] },
+        { candidates: [{ content: { parts: [{ text: 'chào' }] }, finishReason: 'STOP' }] },
+      ]);
+    },
+  });
+  assert.equal(calls, 1);
+  assert.ok(updates.some(u => u.text === '안녕' && u.translation === ''));
+  assert.ok(updates.some(u => u.text === '안녕하세요' && u.translation === 'Xin '));
+  assert.deepEqual(result, { empty: false, language: 'ko', text: '안녕하세요', translation: 'Xin chào' });
+});
+
+test('Gemini translation surfaces HTTP errors, safety blocks, truncation, and incomplete streams', async () => {
+  const input = { text: 'Hi', target: 'ko', key: 'x', model: 'gemini-3.5-flash-lite' };
+  await assert.rejects(translate({ text: 'Hi', target: 'ko', key: '' }), /Gemini API key/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => new Response('', { status: 401 }) }), /rejected the API key/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => new Response('', { status: 404 }) }), /not found/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => new Response('', { status: 429 }) }), /rate limit/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => fakeStream([{ error: { code: 503, status: 'UNAVAILABLE' } }]) }), /busy/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => fakeStream([{ promptFeedback: { blockReason: 'SAFETY' } }]) }), /safety/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => fakeStream([{ candidates: [{ content: { parts: [{ text: '안녕' }] } }] }]) }), /ended early/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => fakeStream([{ candidates: [{ finishReason: 'MAX_TOKENS' }] }]) }), /cut short/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => fakeStream([{ candidates: [{ finishReason: 'SAFETY' }] }]) }), /safety/);
+  await assert.rejects(translate({ ...input, fetchImpl: async () => fakeStream([{ candidates: [{ finishReason: 'STOP' }] }]) }), /ended early/);
+});
+
+test('transcribeWithGemini sends inline WAV audio and parses JSON transcript + language', async () => {
+  const wav = encodeWav(makeSpeechPcm(400));
+  let body;
+  const result = await transcribeWithGemini({
+    wav,
+    source: 'ko',
+    model: 'gemini-3.5-flash-lite',
+    key: 'gem-key',
+    fetchImpl: async (url, options) => {
+      assert.match(url, /gemini-3\.5-flash-lite:generateContent$/);
+      assert.equal(options.headers['x-goog-api-key'], 'gem-key');
+      body = JSON.parse(options.body);
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: '{"text":"안녕하세요","language":"ko"}' }] } }],
+      }), { headers: { 'content-type': 'application/json' } });
+    },
+  });
+  assert.equal(body.contents[0].parts[0].inlineData.mimeType, 'audio/wav');
+  assert.equal(result.text, '안녕하세요');
+  assert.equal(result.language, 'ko');
+
+  const empty = await transcribeWithGemini({
+    wav,
+    source: 'auto',
+    key: 'gem-key',
+    fetchImpl: async () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: '```json\n{"text":"","language":""}\n```' }] } }],
+    })),
+  });
+  assert.deepEqual(empty, { text: '', language: '' });
+});
+
+test('transcribeWithGroq uploads WAV FormData, filters silence hallucinations, and maps language tags', async () => {
+  const wav = encodeWav(makeSpeechPcm(400));
+  const result = await transcribeWithGroq({
+    wav,
+    source: 'ko',
+    key: 'groq-key',
+    fetchImpl: async (url, options) => {
+      assert.equal(url, 'https://api.groq.com/openai/v1/audio/transcriptions');
+      assert.equal(options.headers.Authorization, 'Bearer groq-key');
+      assert.ok(options.body instanceof FormData);
+      assert.equal(options.body.get('model'), 'whisper-large-v3-turbo');
+      assert.equal(options.body.get('language'), 'ko');
+      return new Response(JSON.stringify({
+        text: '오늘 회의 시작할게요.',
+        language: 'Korean',
+        segments: [{ no_speech_prob: 0.02 }],
+      }));
+    },
+  });
+  assert.deepEqual(result, { text: '오늘 회의 시작할게요.', language: 'ko' });
+
+  const hallucination = await transcribeWithGroq({
+    wav,
+    source: 'auto',
+    key: 'groq-key',
+    fetchImpl: async (_url, options) => {
+      assert.equal(options.body.get('language'), null);
+      return new Response(JSON.stringify({
+        text: 'Thank you.',
+        language: 'English',
+        segments: [{ no_speech_prob: 0.94 }],
+      }));
+    },
+  });
+  assert.deepEqual(hallucination, { text: '', language: '' });
+
+  await assert.rejects(
+    transcribeWithGroq({ wav, key: 'bad', fetchImpl: async () => new Response('', { status: 401 }) }),
+    /Groq rejected the API key/,
+  );
+  await assert.rejects(
+    transcribeWithGroq({ wav, key: 'k', fetchImpl: async () => new Response('', { status: 429 }) }),
+    /rate limit/,
+  );
+});
+
+test('a finalized caption supersedes an interim translation, including stale late deltas', async () => {
+  const calls = [];
+  const events = [];
+  const queue = new TranslationQueue(job => new Promise(resolve => calls.push({ job, resolve })), event => events.push(event), 2);
+  queue.submit({ id: 'a', text: 'interim', final: false, target: 'en' });
+  queue.submit({ id: 'a', text: 'confirmed', final: true, target: 'en' });
+  assert.equal(calls[0].job.signal.aborted, true);
+  calls[0].job.onDelta('stale');
+  calls[0].resolve('stale');
+  calls[1].job.onDelta('current');
+  calls[1].resolve('current');
+  await tick();
+  assert.equal(events.length, 2);
+  assert.ok(events.every(event => event.text === 'current'));
+  assert.equal(events.at(-1).done, true);
+  queue.dispose();
+});
+
+test('queue gives finalized speech priority and does not emit after reset', async () => {
+  const calls = [];
+  const events = [];
+  const queue = new TranslationQueue(job => new Promise(resolve => calls.push({ job, resolve })), event => events.push(event), 1);
+  queue.submit({ id: 'a', final: true });
+  queue.submit({ id: 'b', final: false });
+  queue.submit({ id: 'c', final: true });
+  calls[0].resolve('a');
+  await tick();
+  assert.equal(calls[1].job.id, 'c');
+  queue.dispose();
+  calls[1].job.onDelta('hidden');
+  calls[1].resolve('hidden');
+  await tick();
+  assert.equal(events.length, 1);
+  assert.equal(calls.length, 2);
+});
+
+test('queue auto-retries finalized jobs after 429 cooldown and suppresses speculative interim 429 errors', async () => {
+  let finalAttempts = 0;
+  const events = [];
+  const queue = new TranslationQueue(async job => {
+    if (!job.final) {
+      const err = new Error('rate limit');
+      err.rateLimited = true;
+      err.retryAfterMs = 25;
+      throw err;
+    }
+    finalAttempts++;
+    if (finalAttempts === 1) {
+      const err = new Error('rate limit');
+      err.rateLimited = true;
+      err.retryAfterMs = 25;
+      throw err;
+    }
+    return 'Translated after retry';
+  }, event => events.push(event), 2, { maxRateLimitRetries: 2, defaultCooldownMs: 25 });
+
+  try {
+    queue.submit({ id: 'interim-1', text: 'half', final: false, target: 'en' });
+    await tick();
+    await tick();
+    assert.ok(!events.some(e => e.type === 'translation-error'));
+
+    queue.submit({ id: 'final-1', text: 'full sentence', final: true, target: 'en' });
+    await new Promise(resolve => setTimeout(resolve, 65));
+    await tick();
+
+    assert.equal(finalAttempts, 2);
+    assert.ok(!events.some(e => e.type === 'translation-error'));
+    assert.ok(events.some(e => e.type === 'translation' && e.id === 'final-1' && e.text === 'Translated after retry' && e.done === true));
+  } finally {
+    queue.dispose();
+  }
+});
+
+test('queue auto-retries finalized jobs on transient 503 errors without triggering global 429 cooldown', async () => {
+  let finalAttempts = 0;
+  const events = [];
+  const queue = new TranslationQueue(async () => {
+    finalAttempts++;
+    if (finalAttempts === 1) {
+      const err = new Error('Gemini is busy. Please retry.');
+      err.status = 503;
+      err.retryable = true;
+      err.retryAfterMs = 20;
+      throw err;
+    }
+    return 'Translated after 503 retry';
+  }, event => events.push(event), 2, { maxRateLimitRetries: 2, defaultCooldownMs: 25 });
+
+  try {
+    queue.submit({ id: 'final-503', text: 'full sentence', final: true, target: 'en' });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await tick();
+
+    assert.equal(finalAttempts, 2);
+    assert.equal(queue.cooldownUntil, 0);
+    assert.ok(!events.some(e => e.type === 'translation-error'));
+    assert.ok(events.some(e => e.type === 'translation' && e.id === 'final-503' && e.text === 'Translated after 503 retry' && e.done === true));
+  } finally {
+    queue.dispose();
+  }
+});
+
+test('continuous speech is throttled, deduplicates identical interim text, and respects final-only mode (liveInterval=0)', () => {
+  const events = [];
+  const speech = new SpeechSession({ sttProvider: 'deepgram', target: 'en', liveInterval: 1800 }, { gemini: 'g' }, e => events.push(e));
+  speech.queue.dispose();
+  const submitted = [];
+  speech.queue = { submit: row => submitted.push(row), cancel() {}, dispose() {} };
+  const message = { type: 'Results', start: 0, duration: 2, is_final: false, channel: { alternatives: [{ transcript: 'A long conversation' }] } };
+  speech.consume(message);
+  speech.consume(message);
+  assert.equal(submitted.length, 1);
+  assert.equal(events.length, 2);
+  speech.lastInterimAt = Date.now() - 1900;
+  speech.consume(message);
+  assert.equal(submitted.length, 1);
+  speech.consume({ ...message, channel: { alternatives: [{ transcript: 'A long conversation continues' }] } });
+  assert.equal(submitted.length, 2);
+  speech.consume({ ...message, is_final: true });
+  assert.equal(submitted.length, 3);
+  assert.equal(submitted[2].final, true);
+  assert.equal(submitted[2].id, submitted[0].id);
+  speech.dispose();
+
+  const finalOnly = new SpeechSession({ sttProvider: 'deepgram', target: 'en', liveInterval: 0 }, { gemini: 'g' }, () => {});
+  finalOnly.queue.dispose();
+  const finalSubmitted = [];
+  finalOnly.queue = { submit: row => finalSubmitted.push(row), cancel() {}, dispose() {} };
+  finalOnly.consume(message);
+  assert.equal(finalSubmitted.length, 0);
+  finalOnly.consume({ ...message, is_final: true });
+  assert.equal(finalSubmitted.length, 1);
+  finalOnly.dispose();
+});
+
+test('unexpected speech closure preserves the last interim caption as unconfirmed', () => {
+  const events = [];
+  const speech = new SpeechSession({ sttProvider: 'deepgram', target: 'ko', liveInterval: 1000 }, { gemini: 'g' }, e => events.push(e));
+  speech.queue.dispose();
+  speech.queue = { submit() {}, cancel() {}, dispose() {} };
+  speech.consume({ type: 'Results', start: 4, duration: 1, channel: { alternatives: [{ transcript: 'last words' }] } });
+  speech.finishInterim();
+  assert.equal(events.at(-1).segment.unconfirmed, true);
+  assert.equal(events.at(-1).segment.text, 'last words');
+  speech.dispose();
+});
+
+test('Deepgram session respects explicit source language, pause/resume, and live source/target switching', async () => {
+  const sockets = [];
+  class FakeSocket extends EventEmitter {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      this.sent = [];
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(data) { this.sent.push(data); }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'deepgram', source: 'ko', target: 'en', liveInterval: 1800 },
+    { gemini: 'g', deepgram: 'dg' },
+    e => events.push(e),
+    { WebSocketImpl: FakeSocket },
+  );
+
+  try {
+    await speech.start(16000, 0);
+    assert.match(sockets[0].url, /model=nova-3/);
+    assert.match(sockets[0].url, /language=ko/);
+
+    speech.audio(new Int16Array([100, 200]).buffer);
+    assert.equal(sockets[0].sent.length, 1);
+
+    speech.pause();
+    speech.audio(new Int16Array([300, 400]).buffer);
+    assert.equal(sockets[0].sent.length, 2);
+    assert.equal(JSON.parse(sockets[0].sent[1]).type, 'Finalize');
+    assert.equal(events.at(-1).type, 'paused');
+
+    await speech.resume();
+    speech.audio(new Int16Array([500, 600]).buffer);
+    assert.equal(sockets[0].sent.length, 3);
+    assert.equal(events.at(-1).type, 'resumed');
+
+    await speech.setLanguages('en', 'vi');
+    assert.equal(speech.settings.target, 'vi');
+    assert.equal(sockets.length, 2);
+    assert.match(sockets[1].url, /language=en/);
+    assert.ok(!events.some(e => e.type === 'stopped'));
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('VAD-backed SpeechSession transcribes via Groq, translates via Gemini, and flushes on pause', async () => {
+  const fetchCalls = [];
+  const fakeFetch = async url => {
+    fetchCalls.push(url);
+    if (url.includes('groq.com')) {
+      return new Response(JSON.stringify({ text: '안녕하세요', language: 'korean', segments: [{ no_speech_prob: 0.01 }] }));
+    }
+    return fakeStream([{ candidates: [{ content: { parts: [{ text: 'Hello' }] }, finishReason: 'STOP' }] }]);
+  };
+
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'groq', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', liveInterval: 1800 },
+    { gemini: 'gem-key', groq: 'groq-key' },
+    e => events.push(e),
+    { fetchImpl: fakeFetch },
+  );
+
+  await speech.start(16000, 0);
+  speech.audio(makeSpeechPcm(500));
+  speech.pause();
+  speech.audio(makeSpeechPcm(500));
+  speech.audio(makeSilencePcm(950));
+
+  await speech.sttChain;
+  await tick();
+  await tick();
+
+  assert.equal(fetchCalls.filter(u => u.includes('groq.com')).length, 1);
+  assert.equal(fetchCalls.filter(u => u.includes('streamGenerateContent')).length, 1);
+  assert.ok(events.some(e => e.type === 'paused'));
+  assert.ok(events.some(e => e.type === 'segment' && e.segment.text === '안녕하세요' && e.segment.language === 'ko'));
+  assert.ok(events.some(e => e.type === 'translation' && e.text === 'Hello' && e.done === true));
+
+  await speech.resume();
+  speech.stop();
+  await tick();
+  assert.ok(events.some(e => e.type === 'stopped' && e.unexpected === false));
+  speech.dispose();
+});
+
+test('Gemini Live SpeechSession streams interim & final transcripts, flushes on pause, and reconnects on resume', async () => {
+  const sockets = [];
+  class FakeLiveSocket extends EventEmitter {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      this.sent = [];
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw) {
+      const parsed = JSON.parse(raw);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  const fakeFetch = async () => fakeStream([
+    { candidates: [{ content: { parts: [{ text: 'Xin chào' }] }, finishReason: 'STOP' }] },
+  ]);
+
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'vi', model: 'gemini-3.6-flash', liveInterval: 1000 },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { WebSocketImpl: FakeLiveSocket, fetchImpl: fakeFetch, livePauseFallbackMs: 25 },
+  );
+
+  await speech.start(16000, 0);
+  assert.match(sockets[0].url, /BidiGenerateContent/);
+  const setup = sockets[0].sent[0].setup;
+  assert.equal(setup.model, `models/${GEMINI_LIVE_STT_MODEL}`);
+  assert.deepEqual(setup.inputAudioTranscription.languageCodes, ['ko-KR']);
+  assert.equal(setup.inputAudioTranscription.mode, 'VERBATIM');
+  assert.equal(setup.realtimeInputConfig.activityHandling, 'NO_INTERRUPTION');
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_MEDIUM');
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_MEDIUM');
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.prefixPaddingMs, 300);
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 650);
+  assert.equal(
+    new SpeechSession({ noiseMode: 'raw-dialogue' }, { gemini: 'k' }, () => {}).buildGeminiLiveSetup(false)
+      .setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity,
+    'START_SENSITIVITY_HIGH',
+  );
+
+  speech.audio(makeSpeechPcm(100));
+  assert.equal(sockets[0].sent[1].realtimeInput.audio.mimeType, 'audio/pcm;rate=16000');
+
+  sockets[0].emit('message', JSON.stringify({ serverContent: { interimInputTranscription: { text: '안녕' } } }));
+  await tick();
+  assert.ok(events.some(e => e.type === 'segment' && e.segment.final === false && e.segment.text === '안녕'));
+
+  sockets[0].emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '안녕하세요', finished: true } } }));
+  await tick();
+  await tick();
+  assert.ok(events.some(e => e.type === 'segment' && e.segment.final === true && e.segment.text === '안녕하세요'));
+  assert.ok(events.some(e => e.type === 'translation' && e.done === true && e.text === 'Xin chào'));
+
+  sockets[0].emit('message', JSON.stringify({ serverContent: { interimInputTranscription: { text: '감사합니다' } } }));
+  speech.pause();
+  assert.equal(sockets[0].sent.at(-1).realtimeInput.audioStreamEnd, true);
+  sockets[0].close();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await tick();
+  assert.ok(events.some(e => e.type === 'paused'));
+  assert.ok(events.some(e => e.type === 'segment' && e.segment.final === true && e.segment.text === '감사합니다'));
+  assert.ok(!events.some(e => e.type === 'stopped'));
+
+  await speech.resume();
+  assert.equal(sockets.length, 2);
+  assert.ok(events.some(e => e.type === 'resumed'));
+
+  speech.dispose();
+});
+
+test('Gemini Live SpeechSession falls back to Gemini Audio VAD when Live setup is rejected', async () => {
+  class FailingLiveSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+      queueMicrotask(() => this.emit('open'));
+    }
+    send() {
+      queueMicrotask(() => this.emit('message', JSON.stringify({ error: { message: 'Model not supported' } })));
+    }
+    terminate() { this.readyState = 3; }
+  }
+
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'auto', target: 'vi', model: 'gemini-3.6-flash' },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { WebSocketImpl: FailingLiveSocket },
+  );
+
+  await speech.start(16000, 0);
+  assert.equal(speech.provider(), 'gemini');
+  assert.ok(events.some(e => e.type === 'notice' && /Gemini Audio/.test(e.message)));
+  assert.ok(events.some(e => e.type === 'connected'));
+  speech.dispose();
+});
+
+test('Gemini Audio SpeechSession uses a single streaming call per utterance and skips EMPTY silence', async () => {
+  let callIndex = 0;
+  const fakeFetch = async () => {
+    callIndex++;
+    if (callIndex === 1) {
+      return fakeStream([
+        { candidates: [{ content: { parts: [{ text: 'LANG: ko\nORIG: 반갑' }] } }] },
+        { candidates: [{ content: { parts: [{ text: '습니다\nTRANS: Rất vui ' }] } }] },
+        { candidates: [{ content: { parts: [{ text: 'được gặp bạn' }] }, finishReason: 'STOP' }] },
+      ]);
+    }
+    return fakeStream([{ candidates: [{ content: { parts: [{ text: 'EMPTY' }] }, finishReason: 'STOP' }] }]);
+  };
+
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini', source: 'auto', target: 'vi', model: 'gemini-3.5-flash-lite', liveInterval: 1800 },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { fetchImpl: fakeFetch },
+  );
+
+  await speech.start(16000, 0);
+  speech.audio(makeSpeechPcm(400));
+  speech.audio(makeSilencePcm(600));
+  await speech.waitForStt();
+
+  assert.equal(callIndex, 1);
+  assert.ok(events.some(e => e.type === 'segment' && e.segment.final === false && e.segment.text === '반갑'));
+  assert.ok(events.some(e => e.type === 'segment' && e.segment.final === true && e.segment.text === '반갑습니다' && e.segment.language === 'ko'));
+  assert.ok(events.some(e => e.type === 'translation' && e.done === false && e.text === 'Rất vui '));
+  assert.ok(events.some(e => e.type === 'translation' && e.done === true && e.text === 'Rất vui được gặp bạn'));
+
+  const prevSegments = events.filter(e => e.type === 'segment').length;
+  speech.audio(makeSpeechPcm(400));
+  speech.audio(makeSilencePcm(600));
+  await speech.waitForStt();
+
+  assert.equal(callIndex, 2);
+  assert.equal(events.filter(e => e.type === 'segment').length, prevSegments);
+  speech.dispose();
+});
+
+test('Gemini Live SpeechSession refines earlier split-sentence chunks in one call and skips no-op refinements', async () => {
+  const sockets = [];
+  class FakeLiveSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.setup) queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  let fetchCount = 0;
+  let secondPayload = null;
+  const fakeFetch = async (_url, options) => {
+    fetchCount++;
+    const body = JSON.parse(JSON.parse(options.body).contents[0].parts[0].text);
+    if (fetchCount === 1) {
+      assert.equal(body.recentChunks, undefined);
+      return fakeStream([{ candidates: [{ content: { parts: [{ text: 'The new design at the meeting' }] }, finishReason: 'STOP' }] }]);
+    }
+    secondPayload = body;
+    const prevId = body.recentChunks[0].id;
+    return fakeStream([{
+      candidates: [{
+        content: {
+          parts: [{
+            text: `CURRENT: we decided not to present it.\nREFINE ${prevId}: At today’s meeting, regarding the new design,`,
+          }],
+        },
+        finishReason: 'STOP',
+      }],
+    }]);
+  };
+
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', liveInterval: 0, refineContext: true },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { WebSocketImpl: FakeLiveSocket, fetchImpl: fakeFetch, paragraphMerge: false },
+  );
+
+  try {
+    await speech.start(16000, 0);
+    sockets[0].emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '오늘 회의에서 새 디자인을', finished: true } } }));
+    await tick();
+    await tick();
+
+    const seg1 = events.find(e => e.type === 'segment' && e.segment.final);
+    assert.ok(seg1);
+
+    sockets[0].emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '발표하지 않기로 했어요.', finished: true } } }));
+    await tick();
+    await tick();
+
+    assert.equal(fetchCount, 2);
+    assert.equal(secondPayload.continuesPrevious, true);
+    assert.equal(secondPayload.recentChunks[0].id, seg1.segment.id);
+    assert.ok(events.some(e => e.type === 'translation-refine' && e.id === seg1.segment.id && e.text === 'At today’s meeting, regarding the new design,'));
+    assert.ok(events.some(e => e.type === 'translation' && e.done === true && e.text === 'we decided not to present it.'));
+    assert.equal(speech.recentWindow.find(w => w.id === seg1.segment.id).translation, 'At today’s meeting, regarding the new design,');
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('summarizeConversation calls Gemini generateContent and returns structured summary JSON', async () => {
+  let capturedUrl = '';
+  let capturedBody = null;
+  const summary = await summarizeConversation({
+    source: 'ko',
+    target: 'en',
+    model: 'gemini-3.5-flash-lite',
+    key: 'gem-key',
+    segments: [
+      { text: '오늘 디자인을 확정합시다.', translation: 'Let us finalize the design today.', speaker: 0, language: 'ko', start: 1 },
+      { text: '좋아요, 내일까지 공유할게요.', translation: 'Sounds good, I will share it by tomorrow.', speaker: 1, language: 'ko', start: 5 },
+    ],
+    fetchImpl: async (url, options) => {
+      capturedUrl = url;
+      assert.equal(options.headers['x-goog-api-key'], 'gem-key');
+      capturedBody = JSON.parse(options.body);
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: '```json\n{"title":"Design Finalization","overview":"Speakers agreed to finalize the design and share it tomorrow.","keyPoints":["Finalize design today"],"actionItems":["Share design by tomorrow"]}\n```',
+            }],
+          },
+        }],
+      }));
+    },
+  });
+
+  assert.match(capturedUrl, /gemini-3\.5-flash-lite:generateContent$/);
+  assert.equal(capturedBody.generationConfig.responseMimeType, 'application/json');
+  assert.equal(summary.status, 'ready');
+  assert.equal(summary.title, 'Design Finalization');
+  assert.match(summary.overview, /finalize the design/i);
+  assert.deepEqual(summary.keyPoints, ['Finalize design today']);
+  assert.deepEqual(summary.actionItems, ['Share design by tomorrow']);
+  assert.deepEqual(summary.languages, ['Korean', 'English']);
+
+  await assert.rejects(
+    summarizeConversation({ segments: [{ text: 'hi' }], target: 'en', key: '' }),
+    /Gemini API key/,
+  );
+  await assert.rejects(
+    summarizeConversation({
+      segments: [{ text: 'hi' }],
+      target: 'en',
+      key: 'gem-key',
+      retryDelayMs: 10,
+      fallbackModels: [],
+      fetchImpl: async () => new Response('', { status: 429 }),
+    }),
+    /rate limit/,
+  );
+});
+
+test('summarizeConversation retries 503 busy errors twice and falls back to secondary Gemini models', async () => {
+  const attemptedModels = [];
+  const summary = await summarizeConversation({
+    segments: [{ text: 'Xin chào', translation: 'Hello', start: 0, language: 'vi', speaker: 0 }],
+    source: 'vi',
+    target: 'en',
+    model: 'gemini-3.5-flash-lite',
+    key: 'gem-key',
+    retryDelayMs: 10,
+    fallbackModels: ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash'],
+    fetchImpl: async url => {
+      const match = /models\/([^:]+):generateContent/.exec(String(url));
+      const requestedModel = decodeURIComponent(match?.[1] || '');
+      attemptedModels.push(requestedModel);
+      if (attemptedModels.length <= 2) {
+        return new Response(JSON.stringify({ error: { message: 'Model overloaded' } }), { status: 503 });
+      }
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                title: 'Greeting exchange',
+                overview: 'A brief greeting in Vietnamese translated to English.',
+                keyPoints: ['Initial hello exchanged'],
+                actionItems: [],
+              }),
+            }],
+          },
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  assert.deepEqual(attemptedModels, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
+  ]);
+  assert.equal(summary.title, 'Greeting exchange');
+  assert.deepEqual(summary.keyPoints, ['Initial hello exchanged']);
+});
+
+test('exports preserve language labels and omit incomplete translations from subtitles', () => {
+  const rows = [
+    { text: '안녕', translation: 'Hello', target: 'en', start: 1, end: 2, done: true, speaker: 0 },
+    { text: 'incomplete', translation: 'partial', target: 'en', start: 4, end: 5, done: false, speaker: 1 },
+  ];
+  assert.match(exportTranscript(rows, 'txt'), /English: Hello/);
+  assert.match(exportTranscript(rows, 'txt'), /partial \[incomplete\]/);
+  assert.equal(exportTranscript(rows, 'srt'), '1\n00:00:01,000 --> 00:00:02,000\nHello\n');
+  assert.equal(JSON.parse(exportTranscript(rows, 'json')).segments[0].text, '안녕');
+});
+
+test('Gemini Live degrades to minimal setup without falling back to Gemini Audio when extended setup is rejected', async () => {
+  const sockets = [];
+  class MinimalOnlySocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      this.sent = [];
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw) {
+      const parsed = JSON.parse(raw);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        if (parsed.setup.realtimeInputConfig || parsed.setup.inputAudioTranscription?.mode) {
+          queueMicrotask(() => this.emit('message', JSON.stringify({ error: { message: 'Unsupported setup field' } })));
+        } else {
+          queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+        }
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; }
+  }
+
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite' },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { WebSocketImpl: MinimalOnlySocket },
+  );
+
+  try {
+    await speech.start(16000, 0);
+    assert.equal(speech.provider(), 'gemini-live');
+    assert.equal(speech.liveMinimalSetup, true);
+    assert.equal(sockets.length, 2);
+    assert.deepEqual(sockets[1].sent[0].setup.inputAudioTranscription, {});
+    assert.equal(sockets[1].sent[0].setup.realtimeInputConfig, undefined);
+    assert.ok(events.some(e => e.type === 'connected' && e.provider === 'gemini-live'));
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('Gemini Live handles combined frames, auto-commits sentences, strips leading punctuation, and avoids duplicate on idle+turnComplete', async () => {
+  const sockets = [];
+  class FakeLiveSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.setup) queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'vi', target: 'en', liveInterval: 0 },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    {
+      WebSocketImpl: FakeLiveSocket,
+      fetchImpl: async () => fakeStream([{ candidates: [{ content: { parts: [{ text: 'Translated' }] }, finishReason: 'STOP' }] }]),
+      liveIdlePunctMs: 25,
+      liveIdleNoPunctMs: 40,
+      paragraphMerge: false,
+    },
+  );
+
+  try {
+    await speech.start(16000, 0);
+
+    sockets[0].emit('message', JSON.stringify({
+      serverContent: {
+        inputTranscription: { text: 'Xin chào các bạn. Tôi đang' },
+        interimInputTranscription: { text: 'nói' },
+      },
+    }));
+    await tick();
+
+    const finals1 = events.filter(e => e.type === 'segment' && e.segment.final);
+    const interims1 = events.filter(e => e.type === 'segment' && !e.segment.final);
+    assert.equal(finals1.length, 1);
+    assert.equal(finals1[0].segment.text, 'Xin chào các bạn.');
+    assert.equal(interims1.at(-1).segment.text, 'Tôi đang nói');
+
+    sockets[0].emit('message', JSON.stringify({
+      serverContent: {
+        inputTranscription: { text: 'Xin chào các bạn. Tôi đang kiểm tra micro.' },
+      },
+    }));
+    await new Promise(resolve => setTimeout(resolve, 45));
+    await tick();
+
+    const finals2 = events.filter(e => e.type === 'segment' && e.segment.final);
+    assert.equal(finals2.length, 2);
+    assert.equal(finals2[1].segment.text, 'Tôi đang kiểm tra micro.');
+
+    sockets[0].emit('message', JSON.stringify({ serverContent: { turnComplete: true } }));
+    await tick();
+    assert.equal(events.filter(e => e.type === 'segment' && e.segment.final).length, 2);
+
+    sockets[0].emit('message', JSON.stringify({
+      serverContent: {
+        inputTranscription: { text: '. Không liên quan đâu.', finished: true },
+      },
+    }));
+    await tick();
+    const finals3 = events.filter(e => e.type === 'segment' && e.segment.final);
+    assert.equal(finals3.length, 3);
+    assert.equal(finals3[2].segment.text, 'Không liên quan đâu.');
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('Gemini Live buffers PCM audio during reconnect/goAway and flushes after setupComplete', async () => {
+  const sockets = [];
+  let delaySecondSetup = false;
+  let triggerSecondSetup = null;
+  class ReconnectSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      this.sent = [];
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw) {
+      const parsed = JSON.parse(raw);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        if (delaySecondSetup && sockets.length === 2) {
+          triggerSecondSetup = () => this.emit('message', JSON.stringify({ setupComplete: {} }));
+        } else {
+          queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+        }
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', liveInterval: 0 },
+    { gemini: 'gem-key' },
+    () => {},
+    { WebSocketImpl: ReconnectSocket },
+  );
+
+  try {
+    await speech.start(16000, 0);
+    delaySecondSetup = true;
+    const switchPromise = speech.setSource('vi');
+    await tick();
+
+    assert.equal(speech.reconnecting, true);
+    speech.audio(makeSpeechPcm(64));
+    speech.audio(makeSpeechPcm(64));
+    assert.equal(speech.livePendingAudio.length, 2);
+
+    triggerSecondSetup();
+    await switchPromise;
+    await tick();
+
+    assert.equal(speech.reconnecting, false);
+    assert.equal(speech.livePendingAudio.length, 0);
+    const audioFrames = sockets[1].sent.filter(item => item.realtimeInput?.audio);
+    assert.equal(audioFrames.length, 2);
+    assert.deepEqual(sockets[1].sent[0].setup.inputAudioTranscription.languageCodes, ['vi-VN']);
+
+    // goAway triggers seamless reconnect to socket #3.
+    delaySecondSetup = false;
+    sockets[1].emit('message', JSON.stringify({ goAway: { timeLeft: '1s' } }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(sockets.length, 3);
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('Gemini Audio runUtterance retries transient 503 using fallback model instead of dropping speech', async () => {
+  const attemptedModels = [];
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite' },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    {
+      sttRetryDelayMs: 10,
+      fetchImpl: async url => {
+        const match = /models\/([^:]+):streamGenerateContent/.exec(String(url));
+        attemptedModels.push(decodeURIComponent(match?.[1] || ''));
+        if (attemptedModels.length === 1) {
+          return new Response('', { status: 503 });
+        }
+        return fakeStream([
+          { candidates: [{ content: { parts: [{ text: 'LANG: ko\nORIG: 네, 알겠습니다\nTRANS: Yes, understood' }] }, finishReason: 'STOP' }] },
+        ]);
+      },
+    },
+  );
+
+  try {
+    await speech.start(16000, 0);
+    speech.audio(makeSpeechPcm(400));
+    speech.audio(makeSilencePcm(600));
+    await speech.waitForStt();
+
+    assert.deepEqual(attemptedModels, ['gemini-3.5-flash-lite', 'gemini-3.6-flash']);
+    assert.ok(!events.some(e => e.type === 'notice' && /busy/i.test(e.message)));
+    assert.ok(events.some(e => e.type === 'segment' && e.segment.final && e.segment.text === '네, 알겠습니다'));
+    assert.ok(events.some(e => e.type === 'translation' && e.done && e.text === 'Yes, understood'));
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('findLiveSentenceSplit splits long unpunctuated Korean clauses at natural connectives while preserving English abbreviations', () => {
+  const koRunOn = '요새 뭔가 근데 약간 나는 조금 다들 주사 맞아 가지고 그러는 거긴 하지만 그래도 한 번씩 사람들 많은 데 가면 아직 이래도 되나 싶어';
+  const split = findLiveSentenceSplit(koRunOn);
+  assert.ok(split, 'expected Korean clause split at connective');
+  const first = koRunOn.slice(0, split.endIndex);
+  const rest = koRunOn.slice(split.nextStart);
+  assert.match(first, /하지만$/);
+  assert.match(rest, /^그래도 한 번씩/);
+
+  assert.equal(findLiveSentenceSplit('Dr. Kim went to Mt. Hallasan at 3.5 km away.'), null);
+  const multi = findLiveSentenceSplit('Dr. Kim arrived early. Everyone greeted him warmly.');
+  assert.ok(multi);
+  assert.equal('Dr. Kim arrived early. Everyone greeted him warmly.'.slice(0, multi.endIndex), 'Dr. Kim arrived early.');
+});
+
+test('parseRefinedTranslationStream normalizes bracketed or quoted chunk IDs', () => {
+  const validIds = new Set(['seg-1', 'seg-2']);
+  const parsed = parseRefinedTranslationStream(
+    'CURRENT: we decided not to buy it.\nREFINE [seg-1]: Yesterday at the market,\nREFINE <seg-2>: the red jacket',
+    validIds,
+    true,
+  );
+  assert.equal(parsed.text, 'we decided not to buy it.');
+  assert.deepEqual(parsed.refinements, [
+    { id: 'seg-1', text: 'Yesterday at the market,' },
+    { id: 'seg-2', text: 'the red jacket' },
+  ]);
+});
+
+test('SpeechSession TranslationQueue immediately switches to secondary Gemini model on 429/503/404 without stalling', async () => {
+  class InstantSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw) {
+      if (JSON.parse(raw).setup) queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  const modelsCalled = [];
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'vi', model: 'gemini-3.5-flash-lite', liveInterval: 0 },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    {
+      WebSocketImpl: InstantSocket,
+      fetchImpl: async url => {
+        const m = /models\/([^:]+):streamGenerateContent/.exec(String(url));
+        const modelName = decodeURIComponent(m?.[1] || '');
+        modelsCalled.push(modelName);
+        if (modelsCalled.length === 1) {
+          return new Response('', { status: 429, headers: { 'retry-after': '12' } });
+        }
+        if (modelsCalled.length === 2) {
+          return new Response('', { status: 404 });
+        }
+        return fakeStream([{ candidates: [{ content: { parts: [{ text: 'Xin chào' }] }, finishReason: 'STOP' }] }]);
+      },
+    },
+  );
+  speech.queue.fallbackRetryMs = 20;
+
+  try {
+    await speech.start(16000, 0);
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '안녕하세요', finished: true } } }));
+    await new Promise(resolve => setTimeout(resolve, 110));
+    await tick();
+
+    assert.deepEqual(modelsCalled, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite']);
+    assert.equal(speech.queue.cooldownUntil, 0);
+    assert.ok(!events.some(e => e.type === 'translation-error'));
+    assert.ok(events.some(e => e.type === 'translation' && e.done === true && e.text === 'Xin chào'));
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('TranslationQueue preserves chronological order when retrying a failed finalized caption ahead of newer queued captions', async () => {
+  const executed = [];
+  const events = [];
+  const queue = new TranslationQueue(
+    async job => {
+      executed.push(`${job.id}#${job.attempt}`);
+      if (job.id === 'seg-A' && job.attempt === 0) {
+        const err = new Error('transient');
+        err.retryable = true;
+        err.retryAfterMs = 45;
+        throw err;
+      }
+      await new Promise(r => setTimeout(r, 90));
+      return `ok-${job.id}`;
+    },
+    event => events.push(event),
+    2,
+    { maxActiveFinal: 1, maxRateLimitRetries: 2, usesModelFallback: true, fallbackRetryMs: 45 },
+  );
+
+  try {
+    queue.submit({ id: 'seg-A', text: 'first', final: true, target: 'en' });
+    await tick();
+    queue.submit({ id: 'seg-B', text: 'second', final: true, target: 'en' });
+    queue.submit({ id: 'seg-C', text: 'third', final: true, target: 'en' });
+    await new Promise(resolve => setTimeout(resolve, 350));
+    await tick();
+
+    assert.deepEqual(executed, ['seg-A#0', 'seg-B#0', 'seg-A#1', 'seg-C#0']);
+    assert.equal(events.filter(e => e.type === 'translation' && e.done).length, 3);
+  } finally {
+    queue.dispose();
+  }
+});
+
+test('filterNonSpeechTranscript strips music/noise tags and rejects pure non-speech or music hallucinations', () => {
+  assert.equal(filterNonSpeechTranscript('[music]'), '');
+  assert.equal(filterNonSpeechTranscript('(music)'), '');
+  assert.equal(filterNonSpeechTranscript('[음악] ♪ ♫'), '');
+  assert.equal(filterNonSpeechTranscript('(음악) [applause] [laughter] [background noise] [silence]'), '');
+  assert.equal(filterNonSpeechTranscript('라 라 라 라'), '');
+  assert.equal(filterNonSpeechTranscript('라라라라'), '');
+  assert.equal(filterNonSpeechTranscript('la la la la'), '');
+  assert.equal(filterNonSpeechTranscript('...'), '');
+  assert.equal(filterNonSpeechTranscript('[music] 안녕하세요, 반갑습니다. ♪'), '안녕하세요, 반갑습니다.');
+  assert.equal(filterNonSpeechTranscript('(음악) 오늘 회의를 시작할게요.'), '오늘 회의를 시작할게요.');
+  assert.equal(filterNonSpeechTranscript('네, 맞아요. 정말 좋네요.'), '네, 맞아요. 정말 좋네요.');
+});
+
+test('ModelHealthTracker skips cooled-down and unavailable models across all 4 models and recovers after cooldown or success', () => {
+  assert.deepEqual(TRANSLATION_FALLBACK_MODELS, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash-lite',
+    'gemini-3.6-flash',
+  ]);
+  const tracker = new ModelHealthTracker({ cooldownMs: 45000 });
+  const t0 = 100000;
+
+  assert.equal(tracker.pickModel('gemini-3.5-flash-lite', 0, t0), 'gemini-3.5-flash-lite');
+
+  tracker.markFailure('gemini-3.5-flash-lite', { status: 429 }, t0);
+  assert.equal(tracker.pickModel('gemini-3.5-flash-lite', 0, t0 + 1000), 'gemini-3.1-flash-lite');
+
+  assert.equal(tracker.pickModel('gemini-3.5-flash-lite', 0, t0 + 45000), 'gemini-3.5-flash-lite');
+
+  tracker.markFailure('gemini-3.1-flash-lite', { status: 404, modelUnavailable: true }, t0);
+  assert.equal(tracker.pickModel('gemini-3.5-flash-lite', 0, t0 + 1000), 'gemini-2.5-flash-lite');
+
+  const timeoutErr = new Error('timed out');
+  timeoutErr.name = 'TimeoutError';
+  tracker.markFailure('gemini-2.5-flash-lite', timeoutErr, t0);
+  assert.equal(tracker.pickModel('gemini-3.5-flash-lite', 0, t0 + 1000), 'gemini-3.6-flash');
+  tracker.markSuccess('gemini-2.5-flash-lite');
+  assert.equal(tracker.pickModel('gemini-3.5-flash-lite', 0, t0 + 1000), 'gemini-2.5-flash-lite');
+
+  tracker.markFailure('gemini-3.5-flash-lite', { status: 503 }, t0);
+  tracker.markFailure('gemini-2.5-flash-lite', { status: 503 }, t0 + 5000);
+  tracker.markFailure('gemini-3.6-flash', { status: 503 }, t0 + 10000);
+  assert.equal(tracker.pickModel('gemini-3.5-flash-lite', 0, t0 + 12000), 'gemini-3.5-flash-lite');
+});
+
+test('translate enforces firstByteTimeoutMs and uses 512 maxOutputTokens when refineContext is false', async () => {
+  let capturedMaxTokens = null;
+  const ok = await translate({
+    text: '안녕',
+    source: 'ko',
+    target: 'en',
+    refineContext: false,
+    key: 'gem-key',
+    timeoutMs: 9000,
+    firstByteTimeoutMs: 500,
+    fetchImpl: async (_url, options) => {
+      capturedMaxTokens = JSON.parse(options.body).generationConfig.maxOutputTokens;
+      return fakeStream([{ candidates: [{ content: { parts: [{ text: 'Hello' }] }, finishReason: 'STOP' }] }]);
+    },
+  });
+  assert.equal(ok, 'Hello');
+  assert.equal(capturedMaxTokens, 512);
+
+  await assert.rejects(
+    translate({
+      text: '안녕',
+      source: 'ko',
+      target: 'en',
+      key: 'gem-key',
+      timeoutMs: 5000,
+      firstByteTimeoutMs: 40,
+      fetchImpl: (_url, options) => new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+      }),
+    }),
+    err => err.name === 'TimeoutError' && err.retryable === true && err.retryAfterMs === 150,
+  );
+
+  await assert.rejects(
+    translate({
+      text: '안녕',
+      source: 'ko',
+      target: 'en',
+      key: 'gem-key',
+      timeoutMs: 5000,
+      firstByteTimeoutMs: 40,
+      fetchImpl: async (_url, options) => {
+        const stalled = new ReadableStream({
+          start(controller) {
+            options.signal.addEventListener('abort', () => controller.error(options.signal.reason), { once: true });
+          },
+        });
+        return new Response(stalled, { headers: { 'content-type': 'text/event-stream' } });
+      },
+    }),
+    err => err.name === 'TimeoutError' && err.retryable === true && err.retryAfterMs === 150,
+  );
+});
+
+test('SpeechSession merges consecutive sentences into cohesive paragraphs with committedText/liveText and seals on gap/max/pause/speaker', async () => {
+  class InstantSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(raw) {
+      if (JSON.parse(raw).setup) queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  let calls = 0;
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', liveInterval: 0, refineContext: false },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    {
+      WebSocketImpl: InstantSocket,
+      paragraphGapMs: 150,
+      paragraphMaxWeightedChars: 35,
+      fetchImpl: async () => {
+        calls++;
+        const n = calls;
+        if (n === 1) {
+          return fakeStream([{ candidates: [{ content: { parts: [{ text: 'Hello.' }] }, finishReason: 'STOP' }] }]);
+        }
+        if (n === 2) {
+          return fakeStream([
+            { candidates: [{ content: { parts: [{ text: 'How ' }] } }] },
+            { candidates: [{ content: { parts: [{ text: 'are you?' }] }, finishReason: 'STOP' }] },
+          ]);
+        }
+        return fakeStream([{ candidates: [{ content: { parts: [{ text: 'Next paragraph.' }] }, finishReason: 'STOP' }] }]);
+      },
+    },
+  );
+
+  const waitFor = async (predicate, maxMs = 500) => {
+    const start = Date.now();
+    while (!predicate() && Date.now() - start < maxMs) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+
+  try {
+    await speech.start(16000, 0);
+
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '[음악] ♪', finished: true } } }));
+    await tick();
+    assert.equal(events.filter(e => e.type === 'segment').length, 0);
+
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '안녕하세요.', finished: true } } }));
+    await waitFor(() => events.some(e => e.type === 'translation' && e.done === true));
+
+    const p1Seg1 = events.filter(e => e.type === 'segment' && e.segment.final).at(-1).segment;
+    assert.equal(p1Seg1.paragraphOpen, true);
+    assert.equal(p1Seg1.text, '안녕하세요.');
+
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '잘 지내요?', finished: true } } }));
+    await waitFor(() => events.some(e => e.type === 'translation' && e.id === p1Seg1.id && e.done === true && e.text === 'Hello. How are you?'));
+
+    const p1Seg2 = events.filter(e => e.type === 'segment' && e.segment.final).at(-1).segment;
+    assert.equal(p1Seg2.id, p1Seg1.id);
+    assert.equal(p1Seg2.text, '안녕하세요. 잘 지내요?');
+    assert.ok(events.some(e => e.type === 'translation' && e.id === p1Seg1.id && e.committedText === 'Hello.' && e.liveText === 'How' && e.streaming === true));
+    const p1Done = events.filter(e => e.type === 'translation' && e.id === p1Seg1.id && e.done === true).at(-1);
+    assert.equal(p1Done.text, 'Hello. How are you?');
+    assert.equal(p1Done.committedText, 'Hello. How are you?');
+    assert.equal(p1Done.liveText, '');
+    assert.equal(p1Done.streaming, false);
+
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const p1Sealed = events.filter(e => e.type === 'segment' && e.segment.id === p1Seg1.id).at(-1).segment;
+    assert.equal(p1Sealed.paragraphOpen, false);
+
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '오늘 회의에서 아주 중요한 이야기를 나눴습니다.', finished: true } } }));
+    await waitFor(() => events.some(e => e.type === 'translation' && e.done === true && e.text === 'Next paragraph.'));
+    const p2Seg = events.filter(e => e.type === 'segment' && e.segment.final).at(-1).segment;
+    assert.notEqual(p2Seg.id, p1Seg1.id);
+    assert.equal(p2Seg.paragraphOpen, false);
+    assert.equal(calls, 3);
+  } finally {
+    speech.dispose();
+  }
+
+  const dgEvents = [];
+  const dg = new SpeechSession({ sttProvider: 'deepgram', target: 'en', liveInterval: 0 }, { gemini: 'g' }, e => dgEvents.push(e), { paragraphGapMs: 5000 });
+  dg.queue.dispose();
+  dg.queue = { submit() {}, cancel() {}, dispose() {} };
+  dg.consume({
+    type: 'Results',
+    start: 0,
+    duration: 2,
+    is_final: true,
+    channel: {
+      alternatives: [{
+        transcript: 'First speaker. Second speaker.',
+        words: [
+          { word: 'first', punctuated_word: 'First', speaker: 0, start: 0, end: 0.5 },
+          { word: 'speaker', punctuated_word: 'speaker.', speaker: 0, start: 0.5, end: 1 },
+          { word: 'second', punctuated_word: 'Second', speaker: 1, start: 1, end: 1.5 },
+          { word: 'speaker', punctuated_word: 'speaker.', speaker: 1, start: 1.5, end: 2 },
+        ],
+      }],
+    },
+  });
+  const dgSegs = dgEvents.filter(e => e.type === 'segment');
+  const uniqueIds = [...new Set(dgSegs.map(e => e.segment.id))];
+  assert.equal(uniqueIds.length, 2);
+  assert.equal(dgSegs.filter(e => e.segment.id === uniqueIds[0]).at(-1).segment.paragraphOpen, false);
+  assert.equal(dgSegs.filter(e => e.segment.id === uniqueIds[1]).at(-1).segment.paragraphOpen, true);
+  dg.pause();
+  assert.equal(dgEvents.filter(e => e.type === 'segment' && e.segment.id === uniqueIds[1]).at(-1).segment.paragraphOpen, false);
+  dg.dispose();
+});
+
+test('SpeechSession settles concurrent pause -> resume -> setLanguages -> stop cleanly across deepgram, gemini-live, and gemini', async () => {
+  // Bridge-like WebSocket mock: stays in CONNECTING briefly, and close()/terminate() during CONNECTING emits close without error.
+  class BridgeLikeSocket extends EventEmitter {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0; // CONNECTING
+      this.bufferedAmount = 0;
+      this._openTimer = setTimeout(() => {
+        if (this.readyState !== 0) return;
+        this.readyState = 1;
+        this.emit('open');
+      }, 25);
+    }
+    send(raw) {
+      if (typeof raw === 'string') {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed.setup) {
+            setTimeout(() => {
+              if (this.readyState === 1) {
+                this.emit('message', JSON.stringify({ setupComplete: {} }));
+              }
+            }, 15);
+          }
+        } catch {}
+      }
+    }
+    close() {
+      if (this.readyState === 3) return;
+      clearTimeout(this._openTimer);
+      this.readyState = 3;
+      queueMicrotask(() => this.emit('close', 1000, ''));
+    }
+    terminate() {
+      this.close();
+    }
+  }
+
+  const withTimeout = (promise, label, ms = 1500) => Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} hung past ${ms}ms`)), ms)),
+  ]);
+
+  for (const sttProvider of ['deepgram', 'gemini-live', 'gemini']) {
+    const events = [];
+    const speech = new SpeechSession(
+      { sttProvider, source: 'ko', target: 'en', liveInterval: 0 },
+      { gemini: 'gem-key', deepgram: 'dg-key' },
+      e => events.push(e),
+      {
+        WebSocketImpl: BridgeLikeSocket,
+        livePauseFallbackMs: 20,
+        liveStopFlushMs: 20,
+        fetchImpl: async () => fakeStream([{ candidates: [{ content: { parts: [{ text: 'EMPTY' }] }, finishReason: 'STOP' }] }]),
+      },
+    );
+
+    try {
+      await withTimeout(speech.start(16000, 0), `${sttProvider} start`);
+      if (speech.socket && sttProvider === 'gemini-live') {
+        // Force reconnect path on resume by closing socket while paused.
+        speech.pause();
+        speech.socket.close();
+      } else if (speech.socket && sttProvider === 'deepgram') {
+        speech.pause();
+        speech.socket.close();
+      } else {
+        speech.pause();
+      }
+
+      // Trigger concurrent resume() -> setLanguages() -> stop() while socket may still be CONNECTING.
+      const resumeP = speech.resume();
+      const langP = speech.setLanguages('vi', 'ja');
+      speech.stop();
+
+      const settled = await withTimeout(
+        Promise.allSettled([resumeP, langP]),
+        `${sttProvider} concurrent resume/setLanguages/stop`,
+      );
+      for (const outcome of settled) {
+        assert.equal(outcome.status, 'fulfilled', `${sttProvider} unexpected rejection: ${outcome.reason?.message}`);
+      }
+      await new Promise(r => setTimeout(r, 60));
+      assert.equal(speech.closed, true, `${sttProvider} session should be closed after stop`);
+      assert.ok(events.some(e => e.type === 'stopped'), `${sttProvider} should emit stopped event`);
+    } finally {
+      speech.dispose();
+    }
+  }
+});

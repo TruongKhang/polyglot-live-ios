@@ -1,0 +1,19 @@
+{
+  "name": "Polyglot Live",
+  "short_name": "Polyglot",
+  "description": "Real-time speech recognition and translation for live conversations.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f7f8f5",
+  "theme_color": "#234f42",
+  "icons": [
+    {
+      "src": "mark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Polyglot Live">
+  <meta name="theme-color" content="#234f42">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor://localhost; script-src 'self' capacitor://localhost; style-src 'self' capacitor://localhost; img-src 'self' data: capacitor://localhost; connect-src 'self' capacitor://localhost https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://api.groq.com wss://api.deepgram.com ws://127.0.0.1:* http://127.0.0.1:*; media-src 'self' blob: capacitor://localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Polyglot Live</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="mark.svg">
+  <link rel="stylesheet" href="css/styles.css">
+  <script type="module" src="js/native-bridge.js"></script>
+  <script type="module" src="js/renderer.js"></script>
+</head>
+<body>
+  <svg class="symbol-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></symbol>
+    <symbol id="i-wave" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m9 3 1-1h4l1 3 3 1 3 1v4l-2 2-1 3 1 3-3 2-3-1-3 1-2 1-3-3v-3l-2-2-2-2 1-4 3-1 2-2Z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+    <symbol id="i-focus" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M8 9h8m-8 6h6"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="m8 3 9 0-1 7 3 3v2H5v-2l3-3V3Zm4 12v7"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 2 9 4v6c0 5-9 10-9 10S3 17 3 12V6l9-4Z"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5-12-7.5Z"/></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M7 10h12l-4-4M17 14H5l4 4"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-doc" viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7V3Z"/><path d="M14 3v5h5M10 13h6M10 17h4"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5m6-6-6 6 6 6"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  </svg>
+
+  <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+    <div class="sidebar-head">
+      <div class="brand"><img src="mark.svg" alt="" width="40" height="40"><div>polyglot<span>LIVE INTERPRETER</span></div><span class="version">1.0</span></div>
+      <button class="icon-button sidebar-close" id="sidebar-close" type="button" aria-label="Close menu"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div class="workspace-label">YOUR WORKSPACE</div>
+    <button class="nav-button nav-current" id="nav-live" type="button"><svg><use href="#i-wave"/></svg>Live conversation<span class="nav-dot" id="live-nav-dot" hidden></span></button>
+    <button class="nav-button" id="nav-history" type="button"><svg><use href="#i-clock"/></svg>History<span class="nav-count" id="history-count">0</span></button>
+    <button class="nav-button" id="new-session" type="button"><svg><use href="#i-plus"/></svg>New conversation</button>
+    <div class="side-divider"></div>
+    <div class="side-section">
+      <div class="section-kicker">AUDIO INPUT <span class="tiny-dot" id="input-dot"></span></div>
+      <label class="field-label" for="microphone">Microphone</label>
+      <select id="microphone"><option value="default">System default microphone</option></select>
+      <div class="auto-language"><span class="globe-small"><svg><use href="#i-globe"/></svg></span><div><strong id="stt-summary-title">Gemini Live Streaming</strong><span id="stt-summary-detail">Free tier · real-time captions</span></div></div>
+      <div class="noise-mode-badge" id="noise-mode-badge"><span class="noise-mode-dot"></span><span id="noise-mode-summary">Voice focus active</span></div>
+      <p class="side-note">Switch spoken or target languages anytime, or pause without ending the session.</p>
+    </div>
+    <div class="side-divider"></div>
+    <div class="side-section">
+      <div class="section-kicker">THIS CONVERSATION</div>
+      <dl class="stats"><div><dt>Duration</dt><dd id="duration">00:00</dd></div><div><dt>Captions</dt><dd id="caption-count">0</dd></div><div><dt>Speakers detected</dt><dd id="speaker-count">—</dd></div></dl>
+    </div>
+    <div class="sidebar-bottom">
+      <button class="connection-card" id="connection-button" type="button"><span class="connection-icon"><svg><use href="#i-settings"/></svg></span><span><strong id="connection-title">Connect your APIs</strong><small id="connection-description">Gemini API</small></span><span class="chevron">›</span></button>
+      <div class="local-note"><svg><use href="#i-shield"/></svg>Keys stay on this device</div>
+    </div>
+  </aside>
+  <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+  <main>
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-button sidebar-toggle" id="sidebar-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="sidebar"><svg><use href="#i-menu"/></svg></button>
+        <div class="breadcrumb">Workspace <span>/</span> <strong id="breadcrumb-current">Live conversation</strong></div>
+      </div>
+      <div class="topbar-actions"><span id="connection-badge" class="badge"><span></span>Setup needed</span><button class="icon-button" id="pin-button" type="button" title="Keep screen awake" aria-label="Keep screen awake" aria-pressed="false"><svg><use href="#i-pin"/></svg></button></div>
+    </header>
+
+    <div class="view-pane" id="live-view">
+      <section class="page-heading"><div><div class="eyebrow"><span></span> LESS LANGUAGE BARRIER. MORE CONVERSATION.</div><h1>Conversation, understood.</h1><p>Listen in any supported language. Follow along in yours.</p></div><div class="export-wrap"><select id="export-format" aria-label="Export format"><option value="txt">TXT</option><option value="srt">SRT</option><option value="json">JSON</option></select><button class="button secondary" id="export-button" type="button" disabled><svg><use href="#i-download"/></svg>Export</button></div></section>
+
+      <section class="conversation-panel">
+        <div class="panel-toolbar">
+          <div class="language-controls">
+            <div class="target-control language-select-group">
+              <span class="target-icon"><svg><use href="#i-mic"/></svg></span>
+              <div><label for="source-language">SPOKEN LANGUAGE</label><select id="source-language"><option value="auto">Auto-detect</option></select></div>
+            </div>
+            <button id="swap-languages" class="icon-button swap-button" type="button" title="Swap spoken and target languages" aria-label="Swap spoken and target languages" disabled><svg><use href="#i-swap"/></svg></button>
+            <div class="target-control language-select-group">
+              <span class="target-icon"><svg><use href="#i-globe"/></svg></span>
+              <div><label for="target-language">TRANSLATE INTO</label><select id="target-language" aria-describedby="target-hint"><option value="en">English</option></select></div>
+            </div>
+            <span class="target-hint" id="target-hint">Applies to new captions</span>
+          </div>
+          <button id="focus-button" class="button quiet" type="button" aria-pressed="false"><svg><use href="#i-focus"/></svg><span>Presentation view</span></button>
+        </div>
+        <div class="column-headings"><div>ORIGINAL SPEECH <span id="source-label">Auto-detect</span></div><div><svg><use href="#i-arrow"/></svg>TRANSLATION <span id="target-label">English</span></div></div>
+        <div class="transcript-scroll" id="transcript-scroll">
+          <div class="empty-state" id="empty-state">
+            <div class="language-floating pill-one">Hello</div><div class="language-floating pill-two">안녕하세요</div><div class="language-floating pill-three">Xin chào</div>
+            <div class="mic-orbit"><div class="mic-core"><svg><use href="#i-wave"/></svg></div><span></span></div>
+            <h2>A place for every voice.</h2><p>Tap <strong>Start listening</strong> when you’re ready and watch<br>your conversation become translated captions.</p>
+            <button class="demo-button" id="demo-button" type="button">Try a sample conversation <span>↗</span></button>
+            <div class="empty-footnote">Microphone audio → speech recognition → Gemini translation</div>
+          </div>
+          <div id="transcript" role="log" aria-label="Conversation captions" aria-live="off"></div>
+        </div>
+        <div class="panel-bottom"><span id="feed-status"><span class="status-dot"></span>Ready when you are</span><button id="follow-button" type="button" aria-pressed="true">Auto-scroll on ↓</button></div>
+      </section>
+
+      <section class="recording-bar">
+        <div class="recording-status"><span class="microphone-square"><svg><use href="#i-mic"/></svg></span><div><strong id="recording-title">Ready to listen</strong><span id="recording-subtitle">Audio is sent only while listening</span></div></div>
+        <div class="record-controls">
+          <div class="level-meter" id="level-meter" aria-label="Microphone level"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <button id="end-button" class="button secondary end-button" type="button" hidden><svg><use href="#i-stop"/></svg><span>End</span></button>
+          <button id="record-button" class="button primary" type="button"><svg><use href="#i-mic"/></svg><span>Start listening</span><kbd>Ctrl P</kbd></button>
+        </div>
+      </section>
+    </div>
+
+    <section class="view-pane summary-view" id="summary-view" hidden>
+      <div class="summary-header">
+        <div class="summary-header-left">
+          <button id="summary-back" class="button quiet summary-back" type="button"><svg><use href="#i-back"/></svg><span>History</span></button>
+          <div class="eyebrow"><span></span> CONVERSATION SUMMARY</div>
+          <h1 id="summary-title">Conversation</h1>
+          <div class="summary-meta-pills" id="summary-meta"></div>
+        </div>
+        <div class="summary-header-actions">
+          <div class="export-wrap">
+            <select id="summary-export-format" aria-label="Summary export format"><option value="txt">TXT</option><option value="srt">SRT</option><option value="json">JSON</option></select>
+            <button class="button secondary" id="summary-export-button" type="button"><svg><use href="#i-download"/></svg>Export</button>
+          </div>
+          <button id="toggle-script-button" class="button secondary" type="button"><svg><use href="#i-doc"/></svg><span>View full script</span></button>
+          <button id="summary-new-button" class="button primary" type="button"><svg><use href="#i-plus"/></svg><span>New conversation</span></button>
+        </div>
+      </div>
+
+      <div class="summary-body" id="summary-content">
+        <div class="summary-loading" id="summary-loading" hidden><span class="status-dot"></span><span>Generating conversation summary with Gemini…</span></div>
+        <div class="summary-error-box" id="summary-error-box" hidden>
+          <div><strong>Summary unavailable</strong><p id="summary-error-text"></p></div>
+          <button id="retry-summary-button" class="button secondary" type="button">Retry summary</button>
+        </div>
+        <div class="summary-cards" id="summary-cards">
+          <article class="summary-card">
+            <div class="summary-card-kicker"><svg><use href="#i-spark"/></svg>OVERVIEW</div>
+            <p class="summary-overview" id="summary-overview"></p>
+          </article>
+          <div class="summary-two-col">
+            <article class="summary-card">
+              <div class="summary-card-kicker">KEY POINTS</div>
+              <ul class="summary-list" id="summary-points"></ul>
+            </article>
+            <article class="summary-card" id="summary-actions-card">
+              <div class="summary-card-kicker">ACTION ITEMS &amp; DECISIONS</div>
+              <ul class="summary-list" id="summary-actions"></ul>
+            </article>
+          </div>
+        </div>
+        <div class="summary-footer-actions">
+          <button id="summary-script-footer-button" class="button secondary" type="button"><svg><use href="#i-doc"/></svg><span>View full script</span></button>
+          <button id="summary-delete-button" class="text-button danger" type="button"><svg><use href="#i-trash"/></svg> Delete from history</button>
+        </div>
+      </div>
+
+      <div class="conversation-panel summary-script-panel" id="summary-script-panel" hidden>
+        <div class="panel-toolbar">
+          <div class="script-panel-title"><svg><use href="#i-doc"/></svg><strong>Full conversation script</strong><span id="script-line-count">0 captions</span></div>
+          <button id="hide-script-button" class="button quiet" type="button"><svg><use href="#i-back"/></svg><span>Back to summary</span></button>
+        </div>
+        <div class="column-headings"><div>ORIGINAL SPEECH</div><div><svg><use href="#i-arrow"/></svg>TRANSLATION</div></div>
+        <div class="transcript-scroll" id="summary-script-scroll">
+          <div id="summary-script-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view-pane history-view" id="history-view" hidden>
+      <section class="page-heading">
+        <div>
+          <div class="eyebrow"><span></span> SAVED CONVERSATIONS</div>
+          <h1>History</h1>
+          <p>Look back at past summaries, inspect full bilingual scripts, or export transcripts anytime.</p>
+        </div>
+        <div class="history-toolbar">
+          <input id="history-search" type="search" placeholder="Search title, summary, transcript, or language…" aria-label="Search history">
+          <button id="history-new-button" class="button primary" type="button"><svg><use href="#i-plus"/></svg><span>New conversation</span></button>
+        </div>
+      </section>
+      <div class="history-scroll">
+        <div class="history-empty" id="history-empty" hidden>
+          <div class="mic-orbit"><div class="mic-core"><svg><use href="#i-clock"/></svg></div><span></span></div>
+          <h2>No saved conversations yet.</h2>
+          <p>When you tap <strong>End</strong> during a conversation, its summary and full script are saved here automatically.</p>
+        </div>
+        <div class="history-list" id="history-list"></div>
+      </div>
+    </section>
+
+    <footer class="app-footer"><span id="footer-providers">Powered by Gemini</span><span>Live captions may revise as speech is recognized.</span></footer>
+  </main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <dialog id="settings-dialog">
+    <form id="settings-form">
+      <div class="dialog-heading"><div class="dialog-mark"><svg><use href="#i-settings"/></svg></div><button type="button" class="icon-button" id="close-settings" aria-label="Close settings"><svg><use href="#i-close"/></svg></button></div>
+      <div class="eyebrow">MAKE THE CONNECTION</div><h2>Your conversation. Your APIs.</h2><p class="dialog-description">Google Gemini translates captions in real time. Choose a free speech-to-text service below.</p>
+
+      <div class="settings-label-row">
+        <label class="settings-label" for="gemini-key">Gemini API key <span>Translation (+ optional Audio STT)</span></label>
+        <button id="open-gemini-key" class="key-link-button" data-key-provider="gemini" type="button">Get free Gemini key ↗</button>
+      </div>
+      <input id="gemini-key" type="password" autocomplete="off" spellcheck="false" placeholder="AIza…">
+      <p class="field-hint">Free tier available at aistudio.google.com — used for real-time translation.</p>
+
+      <label class="settings-label" for="stt-provider">Speech-to-text service <span>Free options</span></label>
+      <select id="stt-provider">
+        <option value="gemini-live">Gemini Live Streaming (Free tier · real-time while speaking)</option>
+        <option value="gemini">Gemini Audio (Free tier · pause-based single call)</option>
+        <option value="groq">Groq Whisper (Free daily tier)</option>
+        <option value="deepgram">Deepgram Nova-3 ($200 free credit)</option>
+      </select>
+      <p class="field-hint stt-provider-hint" id="stt-provider-hint"></p>
+
+      <div id="groq-key-wrap" hidden>
+        <div class="settings-label-row">
+          <label class="settings-label" for="groq-key">Groq API key <span>Whisper Large v3 Turbo</span></label>
+          <button id="open-groq-key" class="key-link-button" data-key-provider="groq" type="button">Get free Groq key ↗</button>
+        </div>
+        <input id="groq-key" type="password" autocomplete="off" spellcheck="false" placeholder="gsk_…">
+        <p class="field-hint">Free daily tier at console.groq.com (no credit card required).</p>
+      </div>
+
+      <div id="deepgram-key-wrap" hidden>
+        <div class="settings-label-row">
+          <label class="settings-label" for="deepgram-key">Deepgram API key <span>Live streaming STT</span></label>
+          <button id="open-deepgram-key" class="key-link-button" data-key-provider="deepgram" type="button">Get free Deepgram key ↗</button>
+        </div>
+        <input id="deepgram-key" type="password" autocomplete="off" spellcheck="false" placeholder="Your Deepgram API key">
+        <p class="field-hint">$200 free credit at console.deepgram.com (no credit card). Best for sub-second streaming; choose Korean explicitly instead of Auto-detect for Korean speech.</p>
+      </div>
+
+      <div class="settings-two-col">
+        <div>
+          <label class="settings-label" for="gemini-model">Gemini model</label>
+          <input id="gemini-model" value="gemini-3.5-flash-lite" list="gemini-models" spellcheck="false" required pattern="gemini-[a-z0-9.\-]+">
+          <datalist id="gemini-models">
+            <option value="gemini-3.5-flash-lite"></option>
+            <option value="gemini-3.6-flash"></option>
+            <option value="gemini-3.8-flash"></option>
+            <option value="gemini-4-hydrogen"></option>
+            <option value="gemini-2.5-flash"></option>
+          </datalist>
+          <p class="field-hint">gemini-3.5-flash-lite gives the highest free-tier translation quota.</p>
+        </div>
+        <div>
+          <label class="settings-label" for="caption-speed">Live translation updates</label>
+          <select id="caption-speed">
+            <option value="0">Final sentences only · saves free quota</option>
+            <option value="5000">Economy · every 5 seconds</option>
+            <option value="3000">Balanced · every 3 seconds</option>
+            <option value="1800">Responsive · every 1.8 seconds</option>
+            <option value="1500">Smooth · every 1.5 seconds (Recommended)</option>
+            <option value="1000">Fast · every 1 second (high API usage)</option>
+          </select>
+        </div>
+      </div>
+
+      <label class="settings-label" for="noise-mode">Audio noise &amp; music handling <span>Microphone filter</span></label>
+      <select id="noise-mode">
+        <option value="voice-focus">Voice focus · reduce background noise &amp; music (Recommended)</option>
+        <option value="raw-dialogue">Raw studio · quiet room / distant speakers</option>
+      </select>
+      <p class="field-hint">Voice focus applies noise suppression and a speech-band filter to ignore music and ambient hum.</p>
+
+      <label class="checkbox-label"><input id="refine-context" type="checkbox"><span>Gradually refine previous captions as new context arrives</span></label>
+      <label class="checkbox-label"><input id="remember-keys" type="checkbox"><span>Remember API keys with on-device encryption (iOS Keychain / AES-GCM)</span></label>
+      <p class="settings-privacy">Audio goes to your chosen speech service; recognized text goes to Google Gemini for translation. Saved conversation history stays on this device.</p>
+      <div id="settings-status" class="settings-status" role="status"></div>
+      <div class="dialog-actions"><button id="forget-button" class="text-button danger" type="button">Forget keys</button><div><button id="test-button" class="button secondary" type="button">Save &amp; test</button><button class="button primary" type="submit">Save settings</button></div></div>
+    </form>
+  </dialog>
+  <dialog id="new-dialog" class="small-dialog">
+    <h2>Start a fresh conversation?</h2>
+    <p>Choose the languages for your next conversation. Unsaved live captions will be cleared (use <strong>End</strong> first if you want to save and summarize them).</p>
+    <div class="new-languages">
+      <div><label class="settings-label" for="new-source-language">Spoken language</label><select id="new-source-language"><option value="auto">Auto-detect</option></select></div>
+      <div><label class="settings-label" for="new-target-language">Translate into</label><select id="new-target-language"><option value="en">English</option></select></div>
+    </div>
+    <div class="dialog-actions"><button class="button secondary" id="cancel-new" type="button">Cancel</button><button class="button primary" id="confirm-new" type="button">Start fresh</button></div>
+  </dialog>
+</body>
+</html>

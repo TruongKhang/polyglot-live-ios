@@ -1,0 +1,1400 @@
+import { bridgeReady, initBridge } from './native-bridge.js';
+import { AudioCapture } from './audio-capture.js';
+
+const api = window.polyglot || initBridge();
+const $ = id => document.getElementById(id);
+
+let config;
+let recording = false;
+let paused = false;
+let starting = false;
+let stopping = false;
+let demoTimers = [];
+let demoActive = false;
+let follow = true;
+let focusMode = false;
+let pinned = false;
+let toastTimer;
+let startedAt = 0;
+let elapsed = 0;
+let sessionOffset = 0;
+let sessionStartedAt = '';
+let stopResolve = null;
+let resumeAfterSettings = false;
+let currentView = 'live';
+let activeSummary = null;
+let activeProvider = null;
+let scriptVisible = false;
+let historyItems = [];
+let translationRafId = 0;
+let translationTimerId = 0;
+let scrollTimer = 0;
+let lastScrollAt = 0;
+
+const pendingTranslationIds = new Set();
+const rows = new Map();
+const languageNames = new Intl.DisplayNames(['en'], { type: 'language' });
+
+const NOISE_MODE_LABELS = {
+  'voice-focus': 'Voice focus active',
+  'raw-dialogue': 'Raw studio mode',
+};
+
+const STT_META = {
+  'gemini-live': {
+    title: 'Gemini Live Streaming',
+    detail: 'Free tier · real-time captions',
+    short: 'Gemini Live',
+    footer: 'Powered by Gemini Live + Gemini',
+    hint: 'Streams live audio over WebSocket (gemini-transcribe-live-1) using your same Gemini API key so words appear while you speak.',
+  },
+  gemini: {
+    title: 'Gemini Audio STT',
+    detail: 'Free tier · pause-based single call',
+    short: 'Gemini',
+    footer: 'Powered by Gemini (Audio STT + Translation)',
+    hint: 'Uses your single Gemini API key on the free tier. Speaks in natural pauses (VAD) with high Korean/English accuracy.',
+  },
+  groq: {
+    title: 'Groq Whisper STT',
+    detail: 'Free daily tier · VAD utterances',
+    short: 'Gemini + Groq',
+    footer: 'Powered by Gemini + Groq Whisper',
+    hint: 'Uses Whisper Large v3 Turbo on Groq’s recurring free daily tier (separate Groq API key required).',
+  },
+  deepgram: {
+    title: 'Deepgram Nova-3 STT',
+    detail: '$200 free credit · live streaming',
+    short: 'Gemini + Deepgram',
+    footer: 'Powered by Gemini + Deepgram',
+    hint: 'Sub-second WebSocket streaming with speaker labels. Note: select Korean explicitly instead of Auto-detect for Korean speech.',
+  },
+};
+
+const capture = new AudioCapture({
+  onAudio: buffer => api.audio(buffer),
+  onLevel: rawLevel => {
+    if ((!recording && !stopping) || paused) return;
+    const level = Math.min(1, rawLevel * 7);
+    const meter = $('level-meter');
+    if (!meter) return;
+    [...meter.children].forEach((bar, i) => {
+      bar.style.height = `${4 + level * (10 + (i % 4) * 5)}px`;
+      bar.style.backgroundColor = level > 0.05 ? '#91b06d' : '';
+    });
+  },
+  onInterrupt: () => {
+    if (recording && !paused && !stopping && !starting) {
+      void pauseListening();
+    }
+  },
+  onEnded: () => {
+    if (recording) {
+      void stopListening();
+    }
+  },
+});
+
+const displayLanguage = code => {
+  if (code === 'multi') return 'Mixed languages';
+  if (!code || code === 'auto') return 'Auto-detected';
+  if (config?.languages && Object.hasOwn(config.languages, code)) return config.languages[code];
+  try {
+    return languageNames.of(code);
+  } catch {
+    return code.charAt(0).toUpperCase() + code.slice(1);
+  }
+};
+
+function isConfigured() {
+  if (!config?.hasGemini) return false;
+  if (config.sttProvider === 'groq') return config.hasGroq;
+  if (config.sttProvider === 'deepgram') return config.hasDeepgram;
+  return true;
+}
+
+function setSidebarOpen(open) {
+  const isOpen = Boolean(open);
+  document.body.classList.toggle('sidebar-open', isOpen);
+  const backdrop = $('sidebar-backdrop');
+  if (backdrop) backdrop.hidden = !isOpen;
+  const toggle = $('sidebar-toggle');
+  if (toggle) toggle.setAttribute('aria-expanded', String(isOpen));
+}
+
+function toast(message, error = false) {
+  clearTimeout(toastTimer);
+  $('toast').textContent = message;
+  $('toast').classList.toggle('error', error);
+  $('toast').hidden = false;
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, error ? 9000 : 4500);
+}
+
+function formatTime(seconds) {
+  const total = Math.floor(seconds);
+  return total >= 3600
+    ? `${Math.floor(total / 3600)}:${String(Math.floor(total / 60) % 60).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
+    : `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function formatShortDate(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function nowElapsed() {
+  return elapsed + (recording && !paused ? (Date.now() - startedAt) / 1000 : 0);
+}
+
+function resetLevelMeter() {
+  const meter = $('level-meter');
+  if (!meter) return;
+  for (const bar of meter.children) {
+    bar.style.height = '';
+    bar.style.backgroundColor = '';
+  }
+}
+
+function scrollToEnd(immediate = false) {
+  if (!follow) return;
+  const scroller = $('transcript-scroll');
+  if (!scroller) return;
+  if (immediate) {
+    if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = 0; }
+    lastScrollAt = Date.now();
+    scroller.scrollTop = scroller.scrollHeight;
+    return;
+  }
+  const runScroll = () => {
+    scrollTimer = 0;
+    if (!follow) return;
+    lastScrollAt = Date.now();
+    const targetTop = scroller.scrollHeight;
+    if (typeof scroller.scrollTo === 'function') {
+      scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+    } else {
+      scroller.scrollTop = targetTop;
+    }
+  };
+  const now = Date.now();
+  const wait = 140 - (now - lastScrollAt);
+  if (wait <= 0) {
+    if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = 0; }
+    runScroll();
+  } else if (!scrollTimer) {
+    scrollTimer = setTimeout(runScroll, wait);
+  }
+}
+
+function updateStats() {
+  const finals = [...rows.values()].filter(row => row.segment.final);
+  $('caption-count').textContent = String(finals.length);
+  const speakers = new Set(finals.map(row => row.segment.speaker).filter(s => s !== null));
+  $('speaker-count').textContent = speakers.size ? String(speakers.size) : '—';
+  $('export-button').disabled = rows.size === 0;
+}
+
+function setStatus(text) {
+  $('feed-status').replaceChildren();
+  const dot = document.createElement('span');
+  dot.className = 'status-dot';
+  $('feed-status').append(dot, document.createTextNode(text));
+}
+
+function updateSwapState() {
+  const canSwap = Boolean(config && config.source !== 'auto' && config.source !== config.target && !starting && !stopping);
+  $('swap-languages').disabled = !canSwap;
+}
+
+function showView(view) {
+  currentView = view;
+  $('live-view').hidden = view !== 'live';
+  $('summary-view').hidden = view !== 'summary';
+  $('history-view').hidden = view !== 'history';
+  $('nav-live').classList.toggle('nav-current', view === 'live');
+  $('nav-history').classList.toggle('nav-current', view === 'history' || view === 'summary');
+  $('breadcrumb-current').textContent = view === 'live' ? 'Live conversation'
+    : view === 'summary' ? 'Conversation summary'
+    : 'History';
+  setSidebarOpen(false);
+  if (view === 'live') scrollToEnd(true);
+}
+
+function updateNoiseModeBadge() {
+  const mode = config?.noiseMode === 'raw-dialogue' ? 'raw-dialogue' : 'voice-focus';
+  const summary = $('noise-mode-summary');
+  const badge = $('noise-mode-badge');
+  if (summary) summary.textContent = NOISE_MODE_LABELS[mode];
+  if (badge) badge.classList.toggle('raw', mode === 'raw-dialogue');
+}
+
+function refreshConfig() {
+  const ready = isConfigured();
+  const meta = STT_META[config.sttProvider] || STT_META['gemini-live'];
+  $('connection-title').textContent = ready ? 'APIs connected' : 'Connect your APIs';
+  $('connection-description').textContent = ready ? `${meta.short} configured` : meta.short;
+  $('stt-summary-title').textContent = meta.title;
+  $('stt-summary-detail').textContent = meta.detail;
+  $('footer-providers').textContent = meta.footer;
+  updateNoiseModeBadge();
+
+  const badge = $('connection-badge');
+  badge.classList.toggle('ready', ready);
+  badge.replaceChildren(document.createElement('span'), document.createTextNode(ready ? 'APIs configured' : 'Setup needed'));
+
+  $('source-language').value = config.source;
+  $('target-language').value = config.target;
+  $('new-source-language').value = config.source;
+  $('new-target-language').value = config.target;
+  $('source-label').textContent = config.source === 'auto' ? 'Auto-detect' : (config.languages[config.source] || config.source);
+  $('target-label').textContent = config.languages[config.target] || config.target;
+  updateSwapState();
+}
+
+function setRecordUI(state) {
+  document.body.classList.toggle('capturing', state === 'listening');
+  document.body.classList.toggle('paused', state === 'paused');
+
+  const active = state === 'listening' || state === 'paused';
+  const effective = active && activeProvider ? activeProvider : config?.sttProvider;
+  const meta = STT_META[effective] || STT_META['gemini-live'];
+  const busy = state === 'connecting' || state === 'stopping';
+
+  $('end-button').hidden = !active;
+  $('end-button').disabled = busy;
+  $('live-nav-dot').hidden = !active;
+
+  $('record-button').disabled = busy;
+  $('record-button').querySelector('span').textContent = state === 'listening' ? 'Pause'
+    : state === 'paused' ? 'Resume'
+    : state === 'connecting' ? 'Connecting…'
+    : state === 'stopping' ? 'Finishing…'
+    : 'Start listening';
+  $('record-button').querySelector('use').setAttribute('href',
+    state === 'listening' ? '#i-pause' : state === 'paused' ? '#i-play' : '#i-mic');
+
+  $('recording-title').textContent = state === 'listening' ? 'Listening & translating live'
+    : state === 'paused' ? 'Paused'
+    : state === 'connecting' ? 'Connecting your microphone'
+    : state === 'stopping' ? 'Finishing the last captions'
+    : rows.size ? 'Conversation ended'
+    : 'Ready to listen';
+
+  $('recording-subtitle').textContent = state === 'listening' ? `Streaming to ${meta.title}`
+    : state === 'paused' ? 'Finished spoken captions · tap Resume to continue'
+    : rows.size ? 'Export your transcript above, or start a new conversation'
+    : isConfigured() ? 'Tap Start listening when you are ready'
+    : 'Connect your Gemini API key to start live captions';
+
+  $('microphone').disabled = busy;
+  $('connection-button').disabled = busy;
+  $('new-session').disabled = busy;
+  $('input-dot').classList.toggle('on', state === 'listening');
+  updateSwapState();
+
+  if (state === 'listening') setStatus('Listening · translating as you speak');
+  else if (state === 'paused') setStatus('Paused · tap Resume to continue listening');
+  else if (state === 'connecting') setStatus('Connecting to live speech recognition…');
+  else if (state === 'stopping') setStatus('Finishing the last speech segments…');
+  else setStatus(rows.size ? 'Conversation ended · captions kept in memory' : 'Ready when you are');
+}
+
+function joinTranslationParts(committedText, liveText) {
+  if (!committedText) return liveText || '';
+  if (!liveText) return committedText;
+  return !/\s$/.test(committedText) && !/^\s/.test(liveText)
+    ? `${committedText} ${liveText}`
+    : `${committedText}${liveText}`;
+}
+
+function setTranslationDOM(element, committedText, liveText = '', { isTranslating = false, isStreaming = false } = {}) {
+  const textEl = element.querySelector('.translation-text');
+  const committedEl = element.querySelector('.translation-committed');
+  const liveEl = element.querySelector('.translation-live');
+  if (committedEl && liveEl) {
+    committedEl.textContent = committedText;
+    const needsSpace = Boolean(committedText && liveText && !/\s$/.test(committedText) && !/^\s/.test(liveText));
+    liveEl.textContent = liveText ? (needsSpace ? ` ${liveText}` : liveText) : '';
+  } else {
+    textEl.textContent = joinTranslationParts(committedText, liveText);
+  }
+  textEl.classList.toggle('translating', isTranslating);
+  textEl.classList.toggle('streaming-cursor', isStreaming && !isTranslating);
+}
+
+function createCaptionElement(segment, translationText = '', stateLabel = '', refined = false) {
+  const element = document.createElement('article');
+  element.className = 'caption-row';
+  if (refined) element.classList.add('refined');
+  element.innerHTML = '<div class="caption-cell source-cell"><div class="caption-meta"><span class="speaker-avatar"></span><span class="speaker-name"></span><span class="caption-time"></span><span class="caption-language"></span></div><p class="caption-text source-text" dir="auto"></p></div><div class="caption-cell"><div class="caption-meta"><svg><use href="#i-arrow"/></svg><span class="translation-language"></span><span class="caption-language translation-state"></span></div><p class="caption-text translation-text" dir="auto"><span class="translation-committed"></span><span class="translation-live"></span></p><div class="caption-error" hidden></div><button class="retry-button" type="button" hidden>Retry translation</button></div>';
+
+  element.querySelector('.source-text').textContent = segment.text;
+  const avatar = element.querySelector('.speaker-avatar');
+  avatar.textContent = segment.speaker === null ? '•' : String(segment.speaker + 1);
+  avatar.className = `speaker-avatar speaker-${(segment.speaker ?? 0) % 3}`;
+  element.querySelector('.speaker-name').textContent = segment.speaker === null ? 'Speaker' : `Speaker ${segment.speaker + 1}`;
+  element.querySelector('.caption-time').textContent = formatTime(segment.start);
+  element.querySelector('.source-cell .caption-language').textContent = displayLanguage(segment.language);
+  element.querySelector('.translation-language').textContent = config?.languages?.[segment.target] || segment.target || 'Translation';
+  element.querySelector('.translation-state').textContent = stateLabel;
+  setTranslationDOM(element, translationText || '[Not translated]', '');
+  return element;
+}
+
+function paintRowTranslation(row) {
+  const hasContent = Boolean(row.committedText || row.liveText || row.translation);
+  if (!hasContent) return;
+  const committed = row.committedText || (!row.liveText ? row.translation : '');
+  const live = row.liveText || '';
+  setTranslationDOM(row.element, committed, live, {
+    isTranslating: false,
+    isStreaming: !row.done && row.streaming !== false,
+  });
+  row.element.querySelector('.translation-state').textContent = row.segment.unconfirmed ? 'Speech unconfirmed'
+    : !row.segment.final ? 'Live · may revise'
+    : row.done ? 'Translated'
+    : row.segment.paragraphOpen && committed ? 'Updating translation…'
+    : 'Translating';
+}
+
+function flushPendingTranslations() {
+  if (translationRafId) {
+    cancelAnimationFrame(translationRafId);
+    translationRafId = 0;
+  }
+  if (translationTimerId) {
+    clearTimeout(translationTimerId);
+    translationTimerId = 0;
+  }
+  if (!pendingTranslationIds.size) return;
+  const ids = [...pendingTranslationIds];
+  pendingTranslationIds.clear();
+  for (const id of ids) {
+    const row = rows.get(id);
+    if (row) paintRowTranslation(row);
+  }
+  scrollToEnd();
+}
+
+function scheduleRenderTranslation(id) {
+  pendingTranslationIds.add(id);
+  if (document.hidden) {
+    flushPendingTranslations();
+    return;
+  }
+  if (!translationRafId) {
+    translationRafId = requestAnimationFrame(() => {
+      translationRafId = 0;
+      flushPendingTranslations();
+    });
+  }
+  if (!translationTimerId) {
+    translationTimerId = setTimeout(() => {
+      translationTimerId = 0;
+      flushPendingTranslations();
+    }, 50);
+  }
+}
+
+function upsertSegment(segment) {
+  $('empty-state').hidden = true;
+  $('empty-state').style.display = 'none';
+  let row = rows.get(segment.id);
+  const isNew = !row;
+  if (!row) {
+    const element = createCaptionElement(segment, 'Waiting for translation…', segment.final ? 'Translating' : 'Live · may revise');
+    setTranslationDOM(element, 'Waiting for translation…', '', { isTranslating: true });
+    $('transcript').append(element);
+    row = { element, segment: { ...segment }, translation: '', committedText: '', liveText: '', done: false, streaming: false, refined: false };
+    element.querySelector('.retry-button').addEventListener('click', () => api.retry(segment.id).catch(error => toast(error.message, true)));
+    rows.set(segment.id, row);
+  }
+  const prevText = row.segment.text || '';
+  const targetChanged = row.segment.target !== segment.target;
+  const finalChanged = !row.segment.final && segment.final;
+  const textChanged = prevText !== (segment.text || '');
+  const hasExisting = Boolean(row.translation || row.committedText || row.liveText);
+  const shrunkOnSplit = !segment.paragraphOpen && prevText && (segment.text || '').length < prevText.length - 2;
+  row.segment = { ...segment };
+  row.element.classList.toggle('interim', !segment.final);
+  row.element.classList.toggle('paragraph-open', Boolean(segment.paragraphOpen));
+  row.element.querySelector('.source-text').textContent = segment.text;
+  const avatar = row.element.querySelector('.speaker-avatar');
+  avatar.textContent = segment.speaker === null ? '•' : String(segment.speaker + 1);
+  avatar.className = `speaker-avatar speaker-${(segment.speaker ?? 0) % 3}`;
+  row.element.querySelector('.speaker-name').textContent = segment.speaker === null ? 'Speaker' : `Speaker ${segment.speaker + 1}`;
+  row.element.querySelector('.caption-time').textContent = formatTime(segment.start);
+  row.element.querySelector('.source-cell .caption-language').textContent = displayLanguage(segment.language);
+  row.element.querySelector('.translation-language').textContent = config.languages[segment.target] || segment.target;
+  row.element.querySelector('.caption-error').hidden = true;
+  row.element.querySelector('.retry-button').hidden = true;
+
+  const stateEl = row.element.querySelector('.translation-state');
+  if (targetChanged) {
+    pendingTranslationIds.delete(segment.id);
+    row.translation = '';
+    row.committedText = '';
+    row.liveText = '';
+    row.done = false;
+    row.streaming = false;
+    row.refined = false;
+    row.element.classList.remove('refined');
+    setTranslationDOM(row.element, 'Translating…', '', { isTranslating: true });
+    stateEl.textContent = segment.unconfirmed ? 'Speech unconfirmed' : 'Translating';
+  } else if (finalChanged && hasExisting && shrunkOnSplit) {
+    pendingTranslationIds.delete(segment.id);
+    row.translation = '';
+    row.committedText = '';
+    row.liveText = '';
+    row.done = false;
+    row.streaming = false;
+    setTranslationDOM(row.element, 'Translating…', '', { isTranslating: true });
+    stateEl.textContent = segment.unconfirmed ? 'Speech unconfirmed' : 'Translating';
+  } else if (hasExisting) {
+    if (textChanged && (finalChanged || segment.paragraphOpen)) {
+      row.done = false;
+    }
+    stateEl.textContent = segment.unconfirmed ? 'Speech unconfirmed'
+      : !segment.final ? 'Live · may revise'
+      : row.done ? (row.refined ? 'Refined' : 'Translated')
+      : 'Updating translation…';
+  } else {
+    stateEl.textContent = segment.unconfirmed ? 'Speech unconfirmed' : segment.final ? 'Translating' : 'Live · may revise';
+    if (!isNew && finalChanged) {
+      setTranslationDOM(row.element, 'Translating…', '', { isTranslating: true });
+    }
+  }
+  updateStats();
+  scrollToEnd();
+}
+
+function updateTranslation(event) {
+  const row = rows.get(event.id);
+  if (!row || row.segment.target !== event.target) return;
+  const isDone = Boolean(event.done);
+  const hasSplit = typeof event.committedText === 'string';
+  let nextCommitted = '';
+  let nextLive = '';
+  if (isDone || !hasSplit) {
+    nextCommitted = String(event.text || '');
+    nextLive = '';
+  } else {
+    nextCommitted = event.committedText;
+    nextLive = typeof event.liveText === 'string' ? event.liveText : '';
+    if (!nextCommitted && !nextLive && event.text) {
+      nextCommitted = String(event.text);
+    }
+  }
+  const combinedText = typeof event.text === 'string' && event.text.length > 0
+    ? event.text
+    : joinTranslationParts(nextCommitted, nextLive);
+  row.committedText = nextCommitted;
+  row.liveText = nextLive;
+  row.translation = combinedText;
+  row.done = isDone;
+  row.streaming = event.streaming !== undefined ? Boolean(event.streaming) : !isDone;
+  row.error = false;
+  scheduleRenderTranslation(event.id);
+}
+
+function refineTranslation(event) {
+  const row = rows.get(event.id);
+  if (!row || row.segment.target !== event.target) return;
+  const hasSplit = typeof event.committedText === 'string';
+  const nextCommitted = hasSplit ? event.committedText : String(event.text || '');
+  const nextLive = hasSplit && typeof event.liveText === 'string' ? event.liveText : '';
+  const combinedText = typeof event.text === 'string' && event.text.length > 0
+    ? event.text
+    : joinTranslationParts(nextCommitted, nextLive);
+  if (!row.done && !hasSplit && !nextLive) return;
+  if (row.translation === combinedText && row.committedText === nextCommitted && row.liveText === nextLive) return;
+  const isDone = event.done !== undefined ? Boolean(event.done) : !nextLive;
+  const isStreaming = event.streaming !== undefined ? Boolean(event.streaming) : !isDone;
+  pendingTranslationIds.delete(event.id);
+  row.committedText = nextCommitted;
+  row.liveText = nextLive;
+  row.translation = combinedText;
+  row.refined = true;
+  row.done = isDone;
+  row.streaming = isStreaming;
+  setTranslationDOM(row.element, nextCommitted, nextLive, {
+    isTranslating: false,
+    isStreaming,
+  });
+  row.element.querySelector('.translation-state').textContent = isDone ? 'Refined' : 'Updating translation…';
+  row.element.classList.add('refined');
+  row.element.classList.remove('refine-flash');
+  void row.element.offsetWidth;
+  row.element.classList.add('refine-flash');
+}
+
+api.onEvent(event => {
+  if (event.type === 'segment') upsertSegment(event.segment);
+  else if (event.type === 'translation') updateTranslation(event);
+  else if (event.type === 'translation-refine') refineTranslation(event);
+  else if (event.type === 'translation-error') {
+    const row = rows.get(event.id);
+    if (!row) return;
+    pendingTranslationIds.delete(event.id);
+    row.done = false;
+    row.streaming = false;
+    row.error = true;
+    const error = row.element.querySelector('.caption-error');
+    error.textContent = event.message;
+    error.hidden = false;
+    row.element.querySelector('.retry-button').hidden = false;
+    row.element.querySelector('.translation-state').textContent = 'Needs retry';
+    row.element.querySelector('.translation-text').classList.remove('streaming-cursor');
+    if (!row.translation && !row.committedText && !row.liveText) {
+      setTranslationDOM(row.element, 'Translation unavailable', '');
+    }
+  } else if (event.type === 'connected') {
+    activeProvider = event.provider || config?.sttProvider || 'gemini-live';
+    const meta = STT_META[activeProvider] || STT_META['gemini-live'];
+    const fallbackNote = config?.sttProvider === 'gemini-live' && activeProvider === 'gemini' ? ' (fallback)' : '';
+    $('footer-providers').textContent = `${meta.footer}${fallbackNote}`;
+    if (recording) setRecordUI(paused ? 'paused' : 'listening');
+  } else if (event.type === 'activity') {
+    if (recording && !paused) {
+      setStatus(event.busy ? 'Listening · translating speech…' : 'Listening · translating as you speak');
+    }
+  } else if (event.type === 'notice') {
+    toast(event.message, true);
+  } else if (event.type === 'audio-interruption') {
+    if (event.phase === 'began') {
+      if (recording && !paused && !stopping && !starting) {
+        void pauseListening();
+      }
+    } else if (event.phase === 'ended') {
+      if (recording && paused) {
+        toast('Audio interruption ended. Tap Resume to continue listening.');
+      }
+    }
+  } else if (event.type === 'audio-route-change') {
+    if (!recording && !starting) {
+      void loadDevices();
+    } else if (event.reason === 'oldDeviceUnavailable' && recording && !paused) {
+      void pauseListening();
+    }
+  } else if (event.type === 'paused') {
+    if (recording && !paused) {
+      elapsed = nowElapsed();
+      paused = true;
+      capture.setPaused(true);
+      resetLevelMeter();
+      setRecordUI('paused');
+    }
+  } else if (event.type === 'resumed') {
+    if (recording && paused) {
+      paused = false;
+      capture.setPaused(false);
+      startedAt = Date.now();
+      setRecordUI('listening');
+    }
+  } else if (event.type === 'stopped') {
+    void cleanupAudio();
+    activeProvider = null;
+    if (config) $('footer-providers').textContent = (STT_META[config.sttProvider] || STT_META['gemini-live']).footer;
+    if (recording) {
+      if (!paused) elapsed = nowElapsed();
+      recording = false;
+      paused = false;
+    }
+    starting = false;
+    stopping = false;
+    setRecordUI('idle');
+    stopResolve?.();
+    stopResolve = null;
+    if (event.unexpected) toast(event.message, true);
+  }
+});
+
+async function cleanupAudio() {
+  await capture.cleanup();
+  resetLevelMeter();
+}
+
+async function loadDevices() {
+  try {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const selected = $('microphone').value;
+    $('microphone').replaceChildren(new Option('System default microphone', 'default'));
+    for (const device of devices.filter(d => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications')) {
+      $('microphone').append(new Option(device.label || `Microphone ${$('microphone').length}`, device.deviceId));
+    }
+    if ([...$('microphone').options].some(o => o.value === selected)) $('microphone').value = selected;
+  } catch { /* System default remains usable before microphone permission. */ }
+}
+
+async function startListening() {
+  if (recording || starting || stopping) return;
+  if (!isConfigured()) { openSettings(); return; }
+  if (demoActive || $('transcript').querySelector('.demo-banner')) await clearConversation(false);
+  showView('live');
+  starting = true;
+  setRecordUI('connecting');
+  try {
+    const deviceId = $('microphone').value;
+    const noiseMode = config?.noiseMode || 'voice-focus';
+    const maxCaptionTime = Math.max(0, ...[...rows.values()].map(row => row.segment.end || 0));
+    sessionOffset = Math.max(elapsed, maxCaptionTime);
+
+    await capture.start({
+      deviceId,
+      noiseMode,
+      onBeforeStart: ({ sampleRate }) => api.start({ sampleRate, offset: sessionOffset }),
+    });
+
+    if (!sessionStartedAt) sessionStartedAt = new Date().toISOString();
+    recording = true;
+    paused = false;
+    startedAt = Date.now();
+    setRecordUI('listening');
+    void loadDevices();
+    $('empty-state').querySelector('h2').textContent = 'Go ahead. We’re listening.';
+    $('empty-state').querySelector('p').textContent = 'Your captions will appear here as you speak.';
+  } catch (error) {
+    await cleanupAudio();
+    await api.stop().catch(() => {});
+    recording = false;
+    paused = false;
+    stopping = false;
+    setRecordUI('idle');
+    const message = error.name === 'NotAllowedError'
+      ? 'Microphone access is blocked. Allow microphone access for Polyglot Live in iOS Settings.'
+      : error.name === 'NotFoundError'
+        ? 'No microphone was found. Connect one and try again.'
+        : error.message;
+    toast(message, true);
+  } finally {
+    starting = false;
+    updateSwapState();
+  }
+}
+
+async function pauseListening() {
+  if (!recording || paused || stopping || starting) return;
+  await capture.flush();
+  capture.setPaused(true);
+  elapsed = nowElapsed();
+  paused = true;
+  resetLevelMeter();
+  try {
+    await api.pause();
+    setRecordUI('paused');
+  } catch (error) {
+    paused = false;
+    capture.setPaused(false);
+    startedAt = Date.now();
+    setRecordUI('listening');
+    toast(error.message, true);
+  }
+}
+
+async function resumeListening() {
+  if (!recording || !paused || stopping || starting) return;
+  if (demoActive || $('transcript').querySelector('.demo-banner')) {
+    await clearConversation(false);
+    return;
+  }
+  setRecordUI('connecting');
+  try {
+    await capture.resumeContextIfNeeded();
+    await api.resume();
+    capture.setPaused(false);
+    paused = false;
+    startedAt = Date.now();
+    setRecordUI('listening');
+  } catch (error) {
+    setRecordUI('paused');
+    toast(error.message, true);
+  }
+}
+
+async function stopListening() {
+  if (!recording || stopping) return;
+  stopping = true;
+  setRecordUI('stopping');
+  if (!paused) {
+    await capture.flush();
+    elapsed = nowElapsed();
+  }
+  paused = false;
+  recording = false;
+  await cleanupAudio();
+  const stoppedPromise = new Promise(resolve => {
+    const timer = setTimeout(resolve, 2500);
+    stopResolve = () => { clearTimeout(timer); resolve(); };
+  });
+  try {
+    await api.stop();
+    await stoppedPromise;
+  } catch (error) {
+    stopResolve = null;
+    stopping = false;
+    setRecordUI('idle');
+    toast(error.message, true);
+  }
+}
+
+async function waitForPendingTranslations(maxWaitMs = 10000) {
+  const startedWait = Date.now();
+  const deadline = startedWait + maxWaitMs;
+  const retriedIds = new Set();
+  while (Date.now() < deadline) {
+    const failedFinals = [...rows.values()].filter(r => r.segment.final && !r.done && r.error && !retriedIds.has(r.segment.id));
+    if (failedFinals.length > 0 && Date.now() - startedWait >= 4500) {
+      for (const row of failedFinals) {
+        retriedIds.add(row.segment.id);
+        row.error = false;
+        await api.retry(row.segment.id).catch(() => {});
+      }
+    }
+    const hasPending = [...rows.values()].some(r => r.segment.final && !r.done && !r.error);
+    if (!hasPending) break;
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+}
+
+function buildFallbackTitle(sourceCode, targetCode, whenIso) {
+  const srcLabel = sourceCode === 'auto' ? 'Auto-detect' : (config.languages[sourceCode] || sourceCode);
+  const dstLabel = config.languages[targetCode] || targetCode;
+  const datePart = formatShortDate(whenIso);
+  return datePart ? `${srcLabel} → ${dstLabel} · ${datePart}` : `${srcLabel} → ${dstLabel}`;
+}
+
+async function endConversation() {
+  if (starting || stopping) return;
+  const startedIso = sessionStartedAt || new Date().toISOString();
+  if (recording) await stopListening();
+  await waitForPendingTranslations(10000);
+
+  const segments = [...rows.values()]
+    .filter(row => row.segment.text?.trim())
+    .map(row => ({
+      ...row.segment,
+      translation: row.translation,
+      done: row.done,
+      refined: row.refined === true,
+    }));
+
+  if (!segments.length) {
+    await clearConversation(false);
+    toast('No speech was recorded in this session.');
+    return;
+  }
+
+  const endedIso = new Date().toISOString();
+  const totalDuration = Math.max(elapsed, ...segments.map(s => s.end || 0));
+
+  try {
+    const saved = await api.saveHistory({
+      title: buildFallbackTitle(config.source, config.target, startedIso),
+      createdAt: startedIso,
+      endedAt: endedIso,
+      duration: totalDuration,
+      source: config.source,
+      target: config.target,
+      segments,
+      summary: { status: 'pending' },
+    });
+    await clearConversation(false);
+    await refreshHistoryList();
+    await openSummary(saved, { autoSummarize: true });
+  } catch (error) {
+    toast('Could not save conversation: ' + error.message, true);
+  }
+}
+
+async function clearConversation(autoStart = false) {
+  if (recording) await stopListening();
+  await api.reset();
+  demoTimers.forEach(clearTimeout);
+  demoTimers = [];
+  demoActive = false;
+  recording = false;
+  paused = false;
+  starting = false;
+  stopping = false;
+  activeProvider = null;
+  if (config) $('footer-providers').textContent = (STT_META[config.sttProvider] || STT_META['gemini-live']).footer;
+  sessionStartedAt = '';
+  if (translationRafId) { cancelAnimationFrame(translationRafId); translationRafId = 0; }
+  if (translationTimerId) { clearTimeout(translationTimerId); translationTimerId = 0; }
+  if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = 0; }
+  pendingTranslationIds.clear();
+  rows.clear();
+  $('transcript').replaceChildren();
+  elapsed = 0;
+  $('duration').textContent = '00:00';
+  $('empty-state').hidden = false;
+  $('empty-state').style.display = '';
+  $('empty-state').querySelector('h2').textContent = 'A place for every voice.';
+  $('empty-state').querySelector('p').innerHTML = 'Tap <strong>Start listening</strong> when you’re ready and watch<br>your conversation become translated captions.';
+  updateStats();
+  setRecordUI('idle');
+  if (autoStart && isConfigured()) void startListening();
+}
+
+function toggleMainControl() {
+  if (starting || stopping) return;
+  if (!recording) void startListening();
+  else if (paused) void resumeListening();
+  else void pauseListening();
+}
+
+function setScriptVisible(visible) {
+  scriptVisible = visible;
+  $('summary-content').hidden = visible;
+  $('summary-script-panel').hidden = !visible;
+  const label = visible ? 'Hide script' : 'View full script';
+  $('toggle-script-button').querySelector('span').textContent = label;
+  $('summary-script-footer-button').querySelector('span').textContent = label;
+  if (visible) $('summary-script-scroll').scrollTop = 0;
+}
+
+function renderSummary(record) {
+  activeSummary = record;
+  $('summary-title').textContent = record.title || 'Conversation';
+
+  const meta = $('summary-meta');
+  meta.replaceChildren();
+  const srcLabel = record.source === 'auto' ? 'Auto-detect' : (config.languages[record.source] || record.source);
+  const dstLabel = config.languages[record.target] || record.target;
+  const pills = [
+    formatShortDate(record.endedAt || record.createdAt),
+    `${srcLabel} → ${dstLabel}`,
+    formatTime(record.duration || 0),
+    `${record.captionCount} captions`,
+    ...(record.speakerCount ? [`${record.speakerCount} speakers`] : []),
+  ].filter(Boolean);
+  for (const label of pills) {
+    const span = document.createElement('span');
+    span.className = 'meta-pill';
+    span.textContent = label;
+    meta.append(span);
+  }
+
+  const summary = record.summary || {};
+  $('summary-loading').hidden = summary.status !== 'pending';
+  $('summary-error-box').hidden = summary.status !== 'failed';
+  if (summary.status === 'failed') {
+    $('summary-error-text').textContent = summary.error || 'Could not generate summary. You can still view or export the full script.';
+  }
+
+  const hasReady = summary.status === 'ready';
+  $('summary-cards').hidden = !hasReady;
+  if (hasReady) {
+    $('summary-overview').textContent = summary.overview || 'No overview available.';
+
+    const pointsList = $('summary-points');
+    pointsList.replaceChildren();
+    if (summary.keyPoints?.length) {
+      for (const point of summary.keyPoints) {
+        const li = document.createElement('li');
+        li.textContent = point;
+        pointsList.append(li);
+      }
+    } else {
+      const li = document.createElement('li');
+      li.textContent = 'No distinct key points recorded.';
+      pointsList.append(li);
+    }
+
+    const actionsList = $('summary-actions');
+    actionsList.replaceChildren();
+    $('summary-actions-card').hidden = !summary.actionItems?.length;
+    for (const action of (summary.actionItems || [])) {
+      const li = document.createElement('li');
+      li.textContent = action;
+      actionsList.append(li);
+    }
+  }
+
+  const scriptList = $('summary-script-list');
+  scriptList.replaceChildren();
+  $('script-line-count').textContent = `${record.segments.length} captions`;
+  for (const seg of record.segments) {
+    const stateLabel = seg.refined ? 'Refined' : seg.done ? 'Translated' : seg.translation ? 'Incomplete' : 'Not translated';
+    const rowEl = createCaptionElement(seg, seg.translation, stateLabel, seg.refined === true);
+    scriptList.append(rowEl);
+  }
+}
+
+async function openSummary(record, { autoSummarize = false } = {}) {
+  setScriptVisible(false);
+  renderSummary(record);
+  showView('summary');
+
+  if (autoSummarize && record.summary?.status !== 'ready') {
+    const targetId = record.id;
+    renderSummary({ ...record, summary: { ...(record.summary || {}), status: 'pending' } });
+    try {
+      const updated = await api.summarizeHistory(targetId);
+      if (activeSummary?.id === targetId) renderSummary(updated);
+      await refreshHistoryList();
+    } catch (error) {
+      if (activeSummary?.id === targetId) {
+        renderSummary({ ...record, summary: { ...(record.summary || {}), status: 'failed', error: error.message } });
+      }
+    }
+  }
+}
+
+function renderHistoryList() {
+  const query = $('history-search').value.trim().toLowerCase();
+  const filtered = query
+    ? historyItems.filter(item => {
+      const srcLabel = item.source === 'auto' ? 'auto-detect' : (config.languages[item.source] || item.source);
+      const dstLabel = config.languages[item.target] || item.target;
+      return [item.title, item.overview, srcLabel, dstLabel, item.searchText].some(v => String(v || '').toLowerCase().includes(query));
+    })
+    : historyItems;
+
+  $('history-count').textContent = String(historyItems.length);
+  const list = $('history-list');
+  list.replaceChildren();
+  $('history-empty').hidden = filtered.length > 0;
+
+  if (historyItems.length > 0 && filtered.length === 0) {
+    $('history-empty').querySelector('h2').textContent = 'No matching conversations.';
+    $('history-empty').querySelector('p').textContent = 'Try another search keyword or clear the filter.';
+  } else {
+    $('history-empty').querySelector('h2').textContent = 'No saved conversations yet.';
+    $('history-empty').querySelector('p').innerHTML = 'When you tap <strong>End</strong> during a conversation, its summary and full script are saved here automatically.';
+  }
+
+  for (const item of filtered) {
+    const card = document.createElement('div');
+    card.className = 'history-card';
+    card.tabIndex = 0;
+
+    const main = document.createElement('div');
+    main.className = 'history-card-main';
+    const title = document.createElement('h3');
+    title.className = 'history-card-title';
+    title.textContent = item.title || 'Conversation';
+    const overview = document.createElement('p');
+    overview.className = 'history-card-overview';
+    overview.textContent = item.overview || (item.summaryStatus === 'failed' ? 'Summary not generated — open to view full script or retry.' : 'Open to view summary and full script.');
+
+    const meta = document.createElement('div');
+    meta.className = 'history-card-meta';
+    const srcLabel = item.source === 'auto' ? 'Auto-detect' : (config.languages[item.source] || item.source);
+    const dstLabel = config.languages[item.target] || item.target;
+    for (const label of [formatShortDate(item.endedAt || item.createdAt), `${srcLabel} → ${dstLabel}`, formatTime(item.duration || 0), `${item.captionCount} captions`].filter(Boolean)) {
+      const pill = document.createElement('span');
+      pill.className = 'meta-pill';
+      pill.textContent = label;
+      meta.append(pill);
+    }
+    main.append(title, overview, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'history-card-actions';
+    const delBtn = document.createElement('button');
+    delBtn.className = 'icon-button history-delete-btn';
+    delBtn.type = 'button';
+    delBtn.title = 'Delete conversation';
+    delBtn.setAttribute('aria-label', 'Delete conversation');
+    delBtn.innerHTML = '<svg><use href="#i-trash"/></svg>';
+    delBtn.addEventListener('click', async event => {
+      event.stopPropagation();
+      try {
+        historyItems = await api.deleteHistory(item.id);
+        if (activeSummary?.id === item.id) activeSummary = null;
+        renderHistoryList();
+        toast('Conversation removed from history.');
+      } catch (error) { toast(error.message, true); }
+    });
+    actions.append(delBtn);
+
+    const openItem = async () => {
+      try {
+        const full = await api.getHistory(item.id);
+        await openSummary(full, { autoSummarize: full.summary?.status === 'pending' });
+      } catch (error) { toast(error.message, true); }
+    };
+    card.addEventListener('click', () => { void openItem(); });
+    card.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void openItem(); }
+    });
+
+    card.append(main, actions);
+    list.append(card);
+  }
+}
+
+async function refreshHistoryList() {
+  try {
+    historyItems = await api.listHistory();
+    renderHistoryList();
+  } catch { /* History count stays at 0 if unavailable. */ }
+}
+
+function syncSttProviderUI() {
+  const provider = $('stt-provider').value;
+  $('groq-key-wrap').hidden = provider !== 'groq';
+  $('deepgram-key-wrap').hidden = provider !== 'deepgram';
+  $('stt-provider-hint').textContent = (STT_META[provider] || STT_META['gemini-live']).hint;
+}
+
+function clearSecretInputs() {
+  $('gemini-key').value = '';
+  $('groq-key').value = '';
+  $('deepgram-key').value = '';
+}
+
+function openSettings() {
+  setSidebarOpen(false);
+  clearSecretInputs();
+  $('gemini-key').placeholder = config.hasGemini ? 'Key saved · leave blank to keep' : 'AIza…';
+  $('groq-key').placeholder = config.hasGroq ? 'Key saved · leave blank to keep' : 'gsk_…';
+  $('deepgram-key').placeholder = config.hasDeepgram ? 'Key saved · leave blank to keep' : 'Your Deepgram API key';
+  $('stt-provider').value = config.sttProvider;
+  $('gemini-model').value = config.model;
+  $('caption-speed').value = String(config.liveInterval ?? 1500);
+  $('noise-mode').value = config.noiseMode || 'voice-focus';
+  $('refine-context').checked = config.refineContext !== false;
+  $('remember-keys').checked = config.encryptionAvailable ? config.remember : false;
+  $('remember-keys').disabled = !config.encryptionAvailable;
+  $('forget-button').disabled = !config.hasGemini && !config.hasGroq && !config.hasDeepgram;
+  $('settings-status').textContent = config.storageWarning || (!config.encryptionAvailable ? 'On-device encryption is unavailable. Keys can be used for this session only.' : '');
+  $('settings-status').classList.remove('error');
+  syncSttProviderUI();
+  $('settings-dialog').showModal();
+}
+
+async function openSettingsFromToolbar() {
+  if (starting || stopping) return;
+  resumeAfterSettings = recording && !paused;
+  if (recording) await stopListening();
+  openSettings();
+}
+
+async function saveSettings() {
+  config = await api.saveSettings({
+    source: $('source-language').value,
+    target: $('target-language').value,
+    sttProvider: $('stt-provider').value,
+    model: $('gemini-model').value.trim(),
+    liveInterval: Number($('caption-speed').value),
+    noiseMode: $('noise-mode').value || 'voice-focus',
+    refineContext: $('refine-context').checked,
+    remember: $('remember-keys').checked,
+    gemini: $('gemini-key').value,
+    groq: $('groq-key').value,
+    deepgram: $('deepgram-key').value,
+  });
+  clearSecretInputs();
+  $('gemini-key').placeholder = config.hasGemini ? 'Key saved · leave blank to keep' : 'AIza…';
+  $('groq-key').placeholder = config.hasGroq ? 'Key saved · leave blank to keep' : 'gsk_…';
+  $('deepgram-key').placeholder = config.hasDeepgram ? 'Key saved · leave blank to keep' : 'Your Deepgram API key';
+  refreshConfig();
+}
+
+function settingsError(error) {
+  $('settings-status').textContent = error.message;
+  $('settings-status').classList.add('error');
+}
+
+function startNewConversationFlow() {
+  if (starting || stopping) return;
+  setSidebarOpen(false);
+  $('new-source-language').value = config.source;
+  $('new-target-language').value = config.target;
+  $('new-dialog').showModal();
+}
+
+$('sidebar-toggle')?.addEventListener('click', () => {
+  setSidebarOpen(!document.body.classList.contains('sidebar-open'));
+});
+$('sidebar-close')?.addEventListener('click', () => setSidebarOpen(false));
+$('sidebar-backdrop')?.addEventListener('click', () => setSidebarOpen(false));
+
+$('nav-live').addEventListener('click', () => showView('live'));
+$('nav-history').addEventListener('click', async () => {
+  await refreshHistoryList();
+  showView('history');
+});
+
+$('summary-back').addEventListener('click', async () => {
+  await refreshHistoryList();
+  showView('history');
+});
+$('toggle-script-button').addEventListener('click', () => setScriptVisible(!scriptVisible));
+$('summary-script-footer-button').addEventListener('click', () => setScriptVisible(!scriptVisible));
+$('hide-script-button').addEventListener('click', () => setScriptVisible(false));
+$('retry-summary-button').addEventListener('click', () => {
+  if (activeSummary) void openSummary(activeSummary, { autoSummarize: true });
+});
+$('summary-export-button').addEventListener('click', async () => {
+  if (!activeSummary) return;
+  try {
+    const saved = await api.export({
+      format: $('summary-export-format').value,
+      segments: activeSummary.segments,
+    });
+    if (saved) toast('Conversation exported.');
+  } catch (error) { toast(error.message, true); }
+});
+$('summary-delete-button').addEventListener('click', async () => {
+  if (!activeSummary) return;
+  try {
+    historyItems = await api.deleteHistory(activeSummary.id);
+    activeSummary = null;
+    renderHistoryList();
+    showView('history');
+    toast('Conversation removed from history.');
+  } catch (error) { toast(error.message, true); }
+});
+$('summary-new-button').addEventListener('click', startNewConversationFlow);
+$('history-new-button').addEventListener('click', startNewConversationFlow);
+$('history-search').addEventListener('input', renderHistoryList);
+
+$('stt-provider').addEventListener('change', syncSttProviderUI);
+for (const button of document.querySelectorAll('[data-key-provider]')) {
+  button.addEventListener('click', () => {
+    const provider = button.getAttribute('data-key-provider');
+    if (provider) api.openKeyPage(provider).catch(error => settingsError(error));
+  });
+}
+
+$('settings-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  try {
+    await saveSettings();
+    const shouldResume = resumeAfterSettings;
+    resumeAfterSettings = false;
+    $('settings-dialog').close();
+    toast('Connection settings saved.');
+    if (shouldResume && isConfigured()) void startListening();
+  } catch (error) {
+    settingsError(error);
+  }
+});
+
+$('test-button').addEventListener('click', async () => {
+  if (!$('settings-form').reportValidity()) return;
+  $('test-button').disabled = true;
+  $('settings-status').classList.remove('error');
+  $('settings-status').textContent = 'Checking API connection…';
+  try {
+    await saveSettings();
+    $('settings-status').textContent = await api.testConnection();
+  } catch (error) {
+    settingsError(error);
+  } finally {
+    $('test-button').disabled = false;
+  }
+});
+
+$('forget-button').addEventListener('click', async () => {
+  try {
+    resumeAfterSettings = false;
+    config = await api.forgetKeys();
+    refreshConfig();
+    setRecordUI('idle');
+    $('settings-dialog').close();
+    toast('Saved API keys removed.');
+  } catch (error) { settingsError(error); }
+});
+
+$('close-settings').addEventListener('click', () => { clearSecretInputs(); $('settings-dialog').close(); });
+$('settings-dialog').addEventListener('close', () => {
+  clearSecretInputs();
+  if (resumeAfterSettings) {
+    resumeAfterSettings = false;
+    if (isConfigured() && !recording) void startListening();
+  }
+});
+$('connection-button').addEventListener('click', () => { void openSettingsFromToolbar(); });
+
+$('microphone').addEventListener('change', async () => {
+  setSidebarOpen(false);
+  if (!recording || starting || stopping) return;
+  const wasPaused = paused;
+  await stopListening();
+  await startListening();
+  if (wasPaused && recording) await pauseListening();
+});
+
+$('end-button').addEventListener('click', () => { void endConversation(); });
+$('record-button').addEventListener('click', toggleMainControl);
+
+$('source-language').addEventListener('change', async event => {
+  const nextSource = event.target.value;
+  try {
+    await api.setSource(nextSource);
+    config.source = nextSource;
+    const label = nextSource === 'auto' ? 'Auto-detect' : config.languages[nextSource];
+    $('source-label').textContent = label;
+    updateSwapState();
+    toast(`Spoken language set to ${label}.`);
+  } catch (error) {
+    event.target.value = config.source;
+    toast(error.message, true);
+  }
+});
+
+$('target-language').addEventListener('change', async event => {
+  try {
+    await api.setTarget(event.target.value);
+    config.target = event.target.value;
+    $('target-label').textContent = config.languages[config.target];
+    updateSwapState();
+    toast('New captions will be translated into ' + config.languages[config.target] + '.');
+  } catch (error) {
+    event.target.value = config.target;
+    toast(error.message, true);
+  }
+});
+
+$('swap-languages').addEventListener('click', async () => {
+  if (!config || config.source === 'auto' || config.source === config.target) return;
+  const nextSource = config.target;
+  const nextTarget = config.source;
+  try {
+    const updated = await api.setLanguages({ source: nextSource, target: nextTarget });
+    config.source = updated.source;
+    config.target = updated.target;
+    refreshConfig();
+    toast(`Swapped: ${config.languages[config.source]} → ${config.languages[config.target]}.`);
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
+
+$('focus-button').addEventListener('click', () => {
+  focusMode = !focusMode;
+  document.body.classList.toggle('presentation', focusMode);
+  $('focus-button').setAttribute('aria-pressed', String(focusMode));
+  $('focus-button').querySelector('span').textContent = focusMode ? 'Bilingual view' : 'Presentation view';
+  scrollToEnd(true);
+});
+
+$('pin-button').addEventListener('click', async () => {
+  try {
+    pinned = await api.pin(!pinned);
+    $('pin-button').setAttribute('aria-pressed', String(pinned));
+    toast(pinned ? 'Screen will stay awake.' : 'Keep screen awake turned off.');
+  } catch (error) { toast(error.message, true); }
+});
+
+$('follow-button').addEventListener('click', () => {
+  follow = !follow;
+  $('follow-button').setAttribute('aria-pressed', String(follow));
+  $('follow-button').textContent = follow ? 'Auto-scroll on ↓' : 'Auto-scroll off';
+  scrollToEnd(true);
+});
+
+$('new-session').addEventListener('click', startNewConversationFlow);
+$('cancel-new').addEventListener('click', () => $('new-dialog').close());
+$('confirm-new').addEventListener('click', async () => {
+  const nextSource = $('new-source-language').value;
+  const nextTarget = $('new-target-language').value;
+  $('new-dialog').close();
+  if (nextSource !== config.source || nextTarget !== config.target) {
+    try {
+      const updated = await api.setLanguages({ source: nextSource, target: nextTarget });
+      config.source = updated.source;
+      config.target = updated.target;
+      refreshConfig();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+  showView('live');
+  await clearConversation(false);
+});
+
+$('export-button').addEventListener('click', async () => {
+  try {
+    const saved = await api.export({
+      format: $('export-format').value,
+      segments: [...rows.values()].map(row => ({ ...row.segment, translation: row.translation, done: row.done })),
+    });
+    if (saved) toast('Conversation exported.');
+  } catch (error) { toast(error.message, true); }
+});
+
+$('demo-button').addEventListener('click', async () => {
+  if (starting || stopping) return;
+  await clearConversation(false);
+  demoActive = true;
+  const banner = document.createElement('div');
+  banner.className = 'demo-banner';
+  banner.textContent = 'SAMPLE CONVERSATION · Prerecorded text with example English translations. No microphone or API calls. Tap Start listening to translate a real conversation into your chosen language.';
+  $('transcript').append(banner);
+  const samples = [
+    { text: '안녕하세요! 오늘 회의에 와 주셔서 감사합니다.', language: 'ko', speaker: 0, translation: 'Hello! Thank you for joining the meeting today.' },
+    { text: 'Cảm ơn bạn. Tôi rất vui được gặp mọi người.', language: 'vi', speaker: 1, translation: 'Thank you. I’m very happy to meet everyone.' },
+    { text: 'Let’s begin. Could you share the latest project update?', language: 'en', speaker: 2, translation: 'Let’s begin. Could you share the latest project update?' },
+    { text: '네, 새로운 디자인이 준비됐어요. 함께 살펴볼까요?', language: 'ko', speaker: 0, translation: 'Yes, the new design is ready. Shall we take a look together?' },
+  ];
+  setStatus('Sample conversation · example English translations');
+  samples.forEach((sample, index) => {
+    demoTimers.push(setTimeout(() => {
+      const id = `demo-${index}`;
+      upsertSegment({ ...sample, id, target: 'en', start: index * 4, end: index * 4 + 3, final: true });
+      const words = sample.translation.split(' ');
+      words.forEach((_word, n) => demoTimers.push(setTimeout(() => updateTranslation({ id, target: 'en', text: words.slice(0, n + 1).join(' '), done: n === words.length - 1 }), n * 65)));
+      if (index === samples.length - 1) demoActive = false;
+    }, index * 1900));
+  });
+});
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && document.body.classList.contains('sidebar-open')) {
+    setSidebarOpen(false);
+    return;
+  }
+  if (document.querySelector('dialog[open]') || currentView !== 'live') return;
+  if (event.ctrlKey && (event.key === 'Enter' || event.key === 'p' || event.key === 'P')) {
+    event.preventDefault();
+    toggleMainControl();
+  }
+});
+
+setInterval(() => { if (!demoActive) $('duration').textContent = formatTime(nowElapsed()); }, 500);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && pendingTranslationIds.size) flushPendingTranslations();
+});
+window.addEventListener('pagehide', () => { void capture.cleanup(); });
+window.addEventListener('beforeunload', () => { void capture.cleanup(); });
+navigator.mediaDevices?.addEventListener?.('devicechange', () => { if (!recording && !starting) void loadDevices(); });
+
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && !window.Capacitor?.isNativePlatform?.()) {
+  if (window.location.protocol === 'https:' || window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+}
+
+(async () => {
+  try {
+    await bridgeReady;
+    config = await api.settings();
+    const languageEntries = Object.entries(config.languages);
+    for (const id of ['source-language', 'new-source-language']) {
+      $(id).replaceChildren(
+        new Option('Auto-detect', 'auto'),
+        ...languageEntries.map(([value, label]) => new Option(label, value)),
+      );
+    }
+    for (const id of ['target-language', 'new-target-language']) {
+      $(id).replaceChildren(
+        ...languageEntries.map(([value, label]) => new Option(label, value)),
+      );
+    }
+    refreshConfig();
+    setRecordUI('idle');
+    showView('live');
+    await Promise.all([loadDevices(), refreshHistoryList()]);
+    if (config.storageWarning) toast(config.storageWarning, true);
+  } catch (error) {
+    toast('The app could not load settings: ' + error.message, true);
+  }
+})();

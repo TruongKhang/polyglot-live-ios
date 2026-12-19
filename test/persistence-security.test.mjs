@@ -1,0 +1,314 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { HistoryStore, sanitizeConversation, sanitizeSegment, sanitizeSummary } from '../www/js/history.js';
+import { EncryptedKeyStore } from '../www/js/security.js';
+import { LANGUAGES } from '../www/js/core.js';
+
+function createKvStorageMock() {
+  const map = new Map();
+  let cryptoKey = null;
+  return {
+    map,
+    async getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    async setItem(key, value) {
+      map.set(key, String(value));
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+    async getCryptoKey() {
+      return cryptoKey;
+    },
+    async setCryptoKey(key) {
+      cryptoKey = key;
+    },
+    async removeCryptoKey() {
+      cryptoKey = null;
+    },
+    snapshot() {
+      return JSON.stringify([...map.entries()]);
+    },
+  };
+}
+
+test('sanitizeConversation normalizes fields, speaker counts, and segment bounds', () => {
+  const clean = sanitizeConversation({
+    id: 'bad id!',
+    source: 'ko',
+    target: 'en',
+    duration: -5,
+    segments: [
+      { id: 's1', text: '  안녕  ', translation: 'Hello', speaker: 0, language: 'ko', target: 'en', start: 1, end: 2, final: true, done: true, refined: true },
+      { id: 's2', text: '   ', translation: 'ignored' },
+      { id: 's3', text: 'Hi', translation: 'Hi', speaker: 1, language: 'en', target: 'en', start: 3, end: 4, final: true, done: true },
+    ],
+    summary: { status: 'ready', title: 'Greeting', overview: 'Said hello.', keyPoints: ['Greeted'], actionItems: [] },
+  });
+
+  assert.match(clean.id, /^conv-/);
+  assert.equal(clean.duration, 0);
+  assert.equal(clean.captionCount, 2);
+  assert.equal(clean.speakerCount, 2);
+  assert.equal(clean.segments[0].text, '안녕');
+  assert.equal(clean.segments[0].refined, true);
+  assert.equal(clean.title, 'Greeting');
+
+  assert.equal(sanitizeSegment({ text: '   ' }), null);
+  assert.equal(sanitizeSummary({ status: 'bad', keyPoints: [' a ', 123, ''] }).status, 'pending');
+});
+
+test('HistoryStore CRUD, newest-first sort, 100-entry cap, 6000-char searchText, search matching, and corrupt recovery', async () => {
+  let backing = [];
+  const adapter = {
+    async loadAll() {
+      return backing.map(x => structuredClone(x));
+    },
+    async saveAll(items) {
+      backing = items.map(x => structuredClone(x));
+    },
+  };
+
+  const store = new HistoryStore(adapter, 2);
+  assert.deepEqual(await store.list(), []);
+
+  const first = await store.save({
+    id: 'conv-1',
+    title: 'First chat',
+    createdAt: '2026-12-17T10:00:00.000Z',
+    endedAt: '2026-12-17T10:05:00.000Z',
+    duration: 300,
+    source: 'ko',
+    target: 'en',
+    segments: [{ id: 'a', text: '안녕', translation: 'Hello', start: 0, end: 1, final: true, done: true }],
+    summary: { status: 'pending' },
+  });
+
+  const second = await store.save({
+    id: 'conv-2',
+    title: 'Second chat',
+    createdAt: '2026-12-17T11:00:00.000Z',
+    endedAt: '2026-12-17T11:10:00.000Z',
+    duration: 600,
+    source: 'vi',
+    target: 'en',
+    segments: [{ id: 'b', text: 'Xin chào', translation: 'Hello', start: 0, end: 1, final: true, done: true }],
+    summary: { status: 'pending' },
+  });
+
+  const reloaded = new HistoryStore(adapter, 2);
+  const listed = await reloaded.list();
+  assert.deepEqual(listed.map(i => i.id), [second.id, first.id]);
+  assert.match(listed[1].searchText, /안녕/);
+  assert.match(listed[0].searchText, /Xin chào/);
+
+  const updated = await reloaded.updateSummary('conv-1', {
+    status: 'ready',
+    title: 'Design Review Kickoff',
+    overview: 'Reviewed the design.',
+    keyPoints: ['Approved layout'],
+    actionItems: ['Share mockups'],
+  });
+  assert.equal(updated.title, 'Design Review Kickoff');
+  assert.equal((await reloaded.get('conv-1')).summary.overview, 'Reviewed the design.');
+
+  // Verify search fields cover title, overview/summary, transcript (searchText), and language.
+  const searchRows = await reloaded.list();
+  const matchesQuery = (row, q) => {
+    const hay = `${row.title} ${row.overview} ${row.searchText} ${LANGUAGES[row.source] || row.source} ${LANGUAGES[row.target] || row.target}`.toLowerCase();
+    return hay.includes(q.toLowerCase());
+  };
+  assert.ok(searchRows.some(r => matchesQuery(r, 'Design Review')));
+  assert.ok(searchRows.some(r => matchesQuery(r, 'Reviewed the design')));
+  assert.ok(searchRows.some(r => matchesQuery(r, 'Xin chào')));
+  assert.ok(searchRows.some(r => matchesQuery(r, 'Vietnamese')));
+
+  // Adding a 3rd entry evicts the oldest entry beyond maxEntries=2.
+  await reloaded.save({
+    id: 'conv-3',
+    title: 'Third chat',
+    endedAt: '2026-12-17T12:00:00.000Z',
+    segments: [{ id: 'c', text: 'Test', translation: 'Test', start: 0, end: 1 }],
+  });
+  assert.equal((await reloaded.list()).length, 2);
+  assert.equal(await reloaded.delete('conv-3'), true);
+  assert.equal(await reloaded.remove('missing'), false);
+
+  // Default 100-entry cap & 6000-char searchText truncation.
+  const defaultStore = new HistoryStore();
+  assert.equal(defaultStore.maxEntries, 100);
+  const longText = 'word '.repeat(2000);
+  await defaultStore.save({
+    id: 'conv-long',
+    title: 'Long',
+    segments: [{ id: 'l1', text: longText, translation: longText, start: 0, end: 1 }],
+  });
+  const longList = await defaultStore.list();
+  assert.equal(longList[0].searchText.length, 6000);
+
+  for (let i = 0; i < 105; i++) {
+    await defaultStore.save({
+      id: `conv-cap-${i}`,
+      title: `Chat ${i}`,
+      endedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      segments: [{ id: `s-${i}`, text: `msg ${i}`, translation: `tr ${i}`, start: 0, end: 1 }],
+    });
+  }
+  assert.equal((await defaultStore.list()).length, 100);
+
+  // Failing/corrupt adapter falls back cleanly to empty list.
+  const corruptStore = new HistoryStore({
+    async loadAll() { throw new Error('corrupt DB'); },
+    async saveAll() {},
+  });
+  assert.deepEqual(await corruptStore.list(), []);
+});
+
+test('HistoryStore.save evicts the oldest entry by timestamp even when adapter loadAll returns records sorted ascending by id', async () => {
+  const byId = new Map();
+  const idbLikeAdapter = {
+    async loadAll() {
+      // Simulate IndexedDB objectStore.getAll(), which returns records sorted ascending by primary key (id), not by endedAt.
+      return [...byId.values()]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map(item => structuredClone(item));
+    },
+    async saveAll(items) {
+      byId.clear();
+      for (const item of items) {
+        byId.set(item.id, structuredClone(item));
+      }
+    },
+  };
+
+  const store = new HistoryStore(idbLikeAdapter, 2);
+
+  // Use ids whose lexicographical order differs from chronological endedAt order:
+  // 'conv-a-newest' < 'conv-b-oldest' < 'conv-c-middle' by id, while oldest is conv-b-oldest.
+  await store.save({
+    id: 'conv-b-oldest',
+    title: 'Oldest chat',
+    endedAt: '2026-12-17T09:00:00.000Z',
+    segments: [{ id: 's1', text: 'first', translation: 'first', start: 0, end: 1 }],
+  });
+  await store.save({
+    id: 'conv-a-newest',
+    title: 'Middle-then-newest chat',
+    endedAt: '2026-12-17T11:00:00.000Z',
+    segments: [{ id: 's2', text: 'second', translation: 'second', start: 0, end: 1 }],
+  });
+  await store.save({
+    id: 'conv-c-middle',
+    title: 'Latest saved (middle time)',
+    endedAt: '2026-12-17T10:00:00.000Z',
+    segments: [{ id: 's3', text: 'third', translation: 'third', start: 0, end: 1 }],
+  });
+
+  const listed = await store.list();
+  assert.deepEqual(listed.map(item => item.id), ['conv-a-newest', 'conv-c-middle']);
+  assert.equal(await store.get('conv-b-oldest'), null);
+});
+
+test('EncryptedKeyStore encrypts with non-extractable WebCrypto AES-GCM key, leaves no plaintext, and supports remember=false & forgetKeys', async () => {
+  const kv = createKvStorageMock();
+  const secrets = {
+    gemini: 'AIzaSyTestSecretGeminiKey_1234567890',
+    deepgram: 'dg_secret_token_abcdef_987654',
+    groq: 'gsk_secret_groq_key_zyxwvut',
+  };
+
+  const store = new EncryptedKeyStore({ storage: kv, crypto: webcrypto });
+  const saveRes = await store.saveKeys(secrets, { remember: true });
+  assert.deepEqual(saveRes, {
+    remembered: true,
+    encrypted: true,
+    hasGemini: true,
+    hasDeepgram: true,
+    hasGroq: true,
+  });
+
+  // Non-extractable AES-GCM-256 CryptoKey verified.
+  const storedKey = await kv.getCryptoKey();
+  assert.ok(storedKey);
+  assert.equal(storedKey.extractable, false);
+  assert.equal(storedKey.algorithm.name, 'AES-GCM');
+  assert.equal(storedKey.algorithm.length, 256);
+
+  // No plaintext substring appears anywhere in persisted storage.
+  const dumped = kv.snapshot();
+  assert.ok(dumped.includes('ciphertext'));
+  assert.ok(dumped.includes('iv'));
+  assert.equal(dumped.includes(secrets.gemini), false);
+  assert.equal(dumped.includes(secrets.deepgram), false);
+  assert.equal(dumped.includes(secrets.groq), false);
+
+  // Reload in a fresh store sharing the same encrypted storage & key.
+  const reloaded = new EncryptedKeyStore({ storage: kv, crypto: webcrypto });
+  const loaded = await reloaded.loadKeys();
+  assert.deepEqual(loaded, secrets);
+
+  // remember: false keeps keys in memory and wipes persisted encrypted records.
+  const memOnly = await reloaded.saveKeys(secrets, { remember: false });
+  assert.equal(memOnly.remembered, false);
+  assert.deepEqual(reloaded.getMemoryKeys(), secrets);
+  assert.equal(kv.map.size, 0);
+  assert.equal(await kv.getCryptoKey(), null);
+
+  // Re-save then forgetKeys() wipes both memory and persisted storage.
+  await reloaded.saveKeys(secrets, { remember: true });
+  assert.equal(kv.map.size, 1);
+  const forgot = await reloaded.forgetKeys();
+  assert.equal(forgot.remembered, false);
+  assert.equal(forgot.hasGemini, false);
+  assert.deepEqual(reloaded.getMemoryKeys(), { gemini: '', deepgram: '', groq: '' });
+  assert.equal(kv.map.size, 0);
+  assert.equal(await kv.getCryptoKey(), null);
+
+  await assert.rejects(
+    reloaded.saveKeys({ gemini: 'bad\nkey' }, { remember: true }),
+    /invalid characters/,
+  );
+});
+
+test('EncryptedKeyStore delegates to native iOS Keychain plugin when available', async () => {
+  const keychain = new Map();
+  const calls = [];
+  const nativePlugin = {
+    async saveSecret({ service, account, value }) {
+      calls.push({ op: 'save', service, account });
+      keychain.set(`${service}:${account}`, value);
+      return { ok: true };
+    },
+    async loadSecret({ service, account }) {
+      calls.push({ op: 'load', service, account });
+      return { value: keychain.get(`${service}:${account}`) ?? null };
+    },
+    async deleteSecret({ service, account }) {
+      calls.push({ op: 'delete', service, account });
+      keychain.delete(`${service}:${account}`);
+      return { ok: true };
+    },
+  };
+
+  const kv = createKvStorageMock();
+  const store = new EncryptedKeyStore({ nativePlugin, storage: kv, crypto: webcrypto });
+  const secrets = { gemini: 'gem-native-1', deepgram: 'dg-native-2', groq: 'groq-native-3' };
+
+  await store.saveKeys(secrets, { remember: true });
+  assert.equal(kv.map.size, 0, 'native Keychain mode should not write WebCrypto storage records');
+  assert.equal(calls.at(-1).op, 'save');
+
+  const fresh = new EncryptedKeyStore({ nativePlugin, storage: kv, crypto: webcrypto });
+  assert.deepEqual(await fresh.loadKeys(), secrets);
+
+  await fresh.saveKeys(secrets, { remember: false });
+  assert.equal(keychain.size, 0);
+  assert.deepEqual(fresh.getMemoryKeys(), secrets);
+
+  await fresh.saveKeys(secrets, { remember: true });
+  await fresh.forgetKeys();
+  assert.equal(keychain.size, 0);
+  assert.deepEqual(fresh.getMemoryKeys(), { gemini: '', deepgram: '', groq: '' });
+});

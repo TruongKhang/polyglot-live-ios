@@ -1,0 +1,10 @@
+{
+  "appId": "com.polyglotlive.ios",
+  "appName": "Polyglot Live",
+  "webDir": "www",
+  "ios": {
+    "contentInset": "never",
+    "limitsNavigationsToAppBoundDomains": false
+  },
+  "packageClassList": []
+}
