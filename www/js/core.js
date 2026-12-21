@@ -15,12 +15,28 @@ const STT_PROVIDERS = {
   gemini: 'Gemini Audio (Free tier · pause-based single call)',
   groq: 'Groq Whisper (Free daily tier)',
   deepgram: 'Deepgram Nova-3 ($200 free credit)',
+  voicebox: 'Local VoiceBox Server (Free · offline Whisper)',
 };
 
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const DEFAULT_POLISH_MODEL = 'gemini-3.8-flash';
+const DEFAULT_VOICEBOX_URL = 'http://127.0.0.1:17493';
+const VOICEBOX_MODELS = ['turbo', 'large', 'medium', 'small', 'base'];
+const DEFAULT_VOICEBOX_MODEL = 'turbo';
 const GEMINI_LIVE_STT_MODEL = 'gemini-transcribe-live-1';
 const TRANSLATION_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash'];
+
+function normalizeVoiceboxUrl(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return DEFAULT_VOICEBOX_URL;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return DEFAULT_VOICEBOX_URL;
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return DEFAULT_VOICEBOX_URL;
+  }
+}
 
 function translationModelForAttempt(primary = DEFAULT_GEMINI_MODEL, attempt = 0) {
   const base = primary || DEFAULT_GEMINI_MODEL;
@@ -292,6 +308,8 @@ function normalizeSettings(input = {}) {
     sttProvider: Object.hasOwn(STT_PROVIDERS, input.sttProvider) ? input.sttProvider : 'gemini-live',
     model: /^gemini-[a-z0-9.-]{1,80}$/.test(input.model || '') ? input.model : DEFAULT_GEMINI_MODEL,
     polishModel,
+    voiceboxUrl: normalizeVoiceboxUrl(input.voiceboxUrl),
+    voiceboxModel: VOICEBOX_MODELS.includes(input.voiceboxModel) ? input.voiceboxModel : DEFAULT_VOICEBOX_MODEL,
     liveInterval: [0, 1000, 1500, 1800, 3000, 5000].includes(Number(input.liveInterval)) ? Number(input.liveInterval) : 1500,
     noiseMode: ['voice-focus', 'raw-dialogue'].includes(input.noiseMode) ? input.noiseMode : 'voice-focus',
     remember: input.remember !== false,
@@ -932,6 +950,57 @@ async function transcribeWithGemini({ wav, source = 'auto', model = DEFAULT_GEMI
   }
 }
 
+async function transcribeWithVoicebox({
+  wav,
+  source = 'auto',
+  url = DEFAULT_VOICEBOX_URL,
+  model = DEFAULT_VOICEBOX_MODEL,
+  signal,
+  timeoutMs = 25000,
+  fetchImpl = globalThis.fetch,
+}) {
+  const baseUrl = normalizeVoiceboxUrl(url);
+  const audioBytes = toUint8Array(wav);
+  const form = new FormData();
+  form.append('file', new Blob([audioBytes], { type: 'audio/wav' }), 'speech.wav');
+  form.append('model', VOICEBOX_MODELS.includes(model) ? model : DEFAULT_VOICEBOX_MODEL);
+  form.append('format', 'json');
+  if (source && source !== 'auto') {
+    const iso = toIso6391(source);
+    if (iso) form.append('language', iso);
+  }
+
+  let response;
+  try {
+    response = await fetchImpl(`${baseUrl}/transcribe`, {
+      method: 'POST',
+      signal: combinedSignal(signal, timeoutMs),
+      body: form,
+    });
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
+    const msg = error?.name === 'TimeoutError'
+      ? `VoiceBox server at ${baseUrl} timed out.`
+      : `Could not reach VoiceBox server at ${baseUrl}. Make sure VoiceBox is running.`;
+    const wrapped = new Error(msg);
+    wrapped.cause = error;
+    throw wrapped;
+  }
+
+  if (!response.ok) {
+    const error = new Error(`VoiceBox transcription failed (HTTP ${response.status}).`);
+    error.status = response.status;
+    if ([500, 502, 503, 504].includes(response.status)) error.retryable = true;
+    throw error;
+  }
+
+  const json = await response.json();
+  const text = typeof json?.text === 'string' ? json.text.trim() : '';
+  const fallbackLanguage = source === 'auto' ? 'auto' : source;
+  const language = text ? normalizeLanguageTag(json?.language, fallbackLanguage) : '';
+  return { text, language };
+}
+
 async function transcribeWithGroq({ wav, source = 'auto', key, signal, fetchImpl = fetch }) {
   if (!key) throw new Error('Add your Groq API key in Connection settings.');
   const audioBytes = toUint8Array(wav);
@@ -1317,6 +1386,10 @@ export {
   STT_PROVIDERS,
   DEFAULT_GEMINI_MODEL,
   DEFAULT_POLISH_MODEL,
+  DEFAULT_VOICEBOX_URL,
+  VOICEBOX_MODELS,
+  DEFAULT_VOICEBOX_MODEL,
+  normalizeVoiceboxUrl,
   TRANSLATION_FALLBACK_MODELS,
   translationModelForAttempt,
   ModelHealthTracker,
@@ -1345,6 +1418,7 @@ export {
   transcribeAndTranslateWithGemini,
   transcribeWithGemini,
   transcribeWithGroq,
+  transcribeWithVoicebox,
   TranslationQueue,
   timestamp,
   summarizeConversation,

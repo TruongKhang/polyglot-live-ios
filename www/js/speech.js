@@ -1,6 +1,8 @@
 import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_POLISH_MODEL,
+  DEFAULT_VOICEBOX_URL,
+  DEFAULT_VOICEBOX_MODEL,
   TRANSLATION_FALLBACK_MODELS,
   ModelHealthTracker,
   GEMINI_LIVE_STT_MODEL,
@@ -17,6 +19,7 @@ import {
   transcribeAndTranslateWithGemini,
   transcribeWithGemini,
   transcribeWithGroq,
+  transcribeWithVoicebox,
 } from './core.js';
 import { VadSegmenter } from './vad.js';
 
@@ -1597,6 +1600,40 @@ class SpeechSession {
     let emittedSource = false;
 
     try {
+      if (provider === 'voicebox') {
+        let result;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            result = await transcribeWithVoicebox({
+              wav: utterance.wav,
+              source,
+              url: this.settings.voiceboxUrl || DEFAULT_VOICEBOX_URL,
+              model: this.settings.voiceboxModel || DEFAULT_VOICEBOX_MODEL,
+              signal: controller.signal,
+              fetchImpl: this.fetchImpl,
+            });
+            break;
+          } catch (error) {
+            if (attempt === 0 && error?.retryable && !this.closed && !controller.signal.aborted) {
+              await sleep(this.sttRetryDelayMs, controller.signal);
+              continue;
+            }
+            throw error;
+          }
+        }
+        if (this.closed || !result?.text) return;
+        const filtered = filterNonSpeechTranscript(result.text);
+        if (!filtered) return;
+        this.commitClause(filtered, utterance.start, utterance.end, {
+          clauseId: id,
+          speaker: null,
+          language: result.language || fallbackLanguage,
+          target,
+          contextSnapshot,
+        });
+        return;
+      }
+
       if (provider === 'groq') {
         let result;
         for (let attempt = 0; attempt < 2; attempt++) {

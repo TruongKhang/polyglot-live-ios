@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Polyglot Live">
   <meta name="theme-color" content="#234f42">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor://localhost; script-src 'self' capacitor://localhost; style-src 'self' capacitor://localhost; img-src 'self' data: capacitor://localhost; connect-src 'self' capacitor://localhost https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://api.groq.com wss://api.deepgram.com ws://127.0.0.1:* http://127.0.0.1:*; media-src 'self' blob: capacitor://localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor://localhost; script-src 'self' capacitor://localhost; style-src 'self' capacitor://localhost; img-src 'self' data: capacitor://localhost; connect-src 'self' capacitor://localhost https: http: wss://generativelanguage.googleapis.com wss://api.deepgram.com ws://127.0.0.1:*; media-src 'self' blob: capacitor://localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Polyglot Live</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="mark.svg" type="image/svg+xml">
@@ -227,6 +227,7 @@
         <option value="gemini">Gemini Audio (Free tier · pause-based single call)</option>
         <option value="groq">Groq Whisper (Free daily tier)</option>
         <option value="deepgram">Deepgram Nova-3 ($200 free credit)</option>
+        <option value="voicebox">Local VoiceBox Server (Free · offline Whisper)</option>
       </select>
       <p class="field-hint stt-provider-hint" id="stt-provider-hint"></p>
 
@@ -246,6 +247,28 @@
         </div>
         <input id="deepgram-key" type="password" autocomplete="off" spellcheck="false" placeholder="Your Deepgram API key">
         <p class="field-hint">$200 free credit at console.deepgram.com (no credit card). Best for sub-second streaming; choose Korean explicitly instead of Auto-detect for Korean speech.</p>
+      </div>
+
+      <div id="voicebox-config-wrap" hidden>
+        <div class="settings-label-row">
+          <label class="settings-label" for="voicebox-url">VoiceBox Server <span>Offline Whisper (/transcribe)</span></label>
+          <button id="open-voicebox-link" class="key-link-button" data-key-provider="voicebox" type="button">Get VoiceBox ↗</button>
+        </div>
+        <div class="settings-two-col">
+          <div>
+            <input id="voicebox-url" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:17493" placeholder="http://127.0.0.1:17493">
+          </div>
+          <div>
+            <select id="voicebox-model" aria-label="VoiceBox Whisper model">
+              <option value="turbo">Whisper Turbo (Recommended)</option>
+              <option value="large">Whisper Large v3</option>
+              <option value="medium">Whisper Medium</option>
+              <option value="small">Whisper Small</option>
+              <option value="base">Whisper Base</option>
+            </select>
+          </div>
+        </div>
+        <p class="field-hint">Use http://&lt;mac-ip&gt;:17493 when VoiceBox runs on your MacBook/LAN, or your Tailscale HTTPS URL.</p>
       </div>
 
       <div class="settings-two-col">
