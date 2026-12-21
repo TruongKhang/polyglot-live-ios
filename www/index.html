@@ -250,7 +250,7 @@
 
       <div class="settings-two-col">
         <div>
-          <label class="settings-label" for="gemini-model">Gemini model</label>
+          <label class="settings-label" for="gemini-model">Live translation model</label>
           <input id="gemini-model" value="gemini-3.5-flash-lite" list="gemini-models" spellcheck="false" required pattern="gemini-[a-z0-9.\-]+">
           <datalist id="gemini-models">
             <option value="gemini-3.5-flash-lite"></option>
@@ -259,20 +259,24 @@
             <option value="gemini-4-hydrogen"></option>
             <option value="gemini-2.5-flash"></option>
           </datalist>
-          <p class="field-hint">gemini-3.5-flash-lite gives the highest free-tier translation quota.</p>
+          <p class="field-hint">gemini-3.5-flash-lite gives the fastest live captions &amp; highest quota.</p>
         </div>
         <div>
-          <label class="settings-label" for="caption-speed">Live translation updates</label>
-          <select id="caption-speed">
-            <option value="0">Final sentences only · saves free quota</option>
-            <option value="5000">Economy · every 5 seconds</option>
-            <option value="3000">Balanced · every 3 seconds</option>
-            <option value="1800">Responsive · every 1.8 seconds</option>
-            <option value="1500">Smooth · every 1.5 seconds (Recommended)</option>
-            <option value="1000">Fast · every 1 second (high API usage)</option>
-          </select>
+          <label class="settings-label" for="gemini-polish-model">Polish &amp; summary model</label>
+          <input id="gemini-polish-model" value="gemini-3.8-flash" list="gemini-models" spellcheck="false" placeholder="Same as live model (off)" pattern="(gemini-[a-z0-9.\-]+)?">
+          <p class="field-hint">Upgrades sealed paragraphs &amp; summaries (default: gemini-3.8-flash).</p>
         </div>
       </div>
+
+      <label class="settings-label" for="caption-speed">Live translation updates</label>
+      <select id="caption-speed">
+        <option value="0">Final sentences only · saves free quota</option>
+        <option value="5000">Economy · every 5 seconds</option>
+        <option value="3000">Balanced · every 3 seconds</option>
+        <option value="1800">Responsive · every 1.8 seconds</option>
+        <option value="1500">Smooth · every 1.5 seconds (Recommended)</option>
+        <option value="1000">Fast · every 1 second (high API usage)</option>
+      </select>
 
       <label class="settings-label" for="noise-mode">Audio noise &amp; music handling <span>Microphone filter</span></label>
       <select id="noise-mode">

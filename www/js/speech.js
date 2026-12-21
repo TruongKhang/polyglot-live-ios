@@ -1,5 +1,6 @@
 import {
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_POLISH_MODEL,
   TRANSLATION_FALLBACK_MODELS,
   ModelHealthTracker,
   GEMINI_LIVE_STT_MODEL,
@@ -12,11 +13,16 @@ import {
   splitBySpeaker,
   TranslationQueue,
   translate,
+  polishTranslation,
   transcribeAndTranslateWithGemini,
   transcribeWithGemini,
   transcribeWithGroq,
 } from './core.js';
 import { VadSegmenter } from './vad.js';
+
+function normalizeForDedupe(text = '') {
+  return String(text || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
 
 const WS_OPEN = 1;
 const utf8Decoder = new TextDecoder();
@@ -233,6 +239,9 @@ class SpeechSession {
     this.livePendingAudio = [];
     this.livePendingAudioBytes = 0;
     this.maxPendingLiveAudioBytes = 160000;
+    this.recentLiveCommitted = [];
+    this.liveDedupeWindowMs = deps.liveDedupeWindowMs ?? 8000;
+    this.polishControllers = new Set();
     this.pendingStart = null;
     this.pauseFlushTimer = null;
     this.sttQueue = [];
@@ -326,6 +335,17 @@ class SpeechSession {
   }
 
   computeParagraphTranslation(para) {
+    if (para.polishedTranslation) {
+      return {
+        text: para.polishedTranslation,
+        committedText: para.polishedTranslation,
+        liveText: '',
+        done: true,
+        streaming: false,
+        refined: true,
+      };
+    }
+
     const committedParts = [];
     const liveParts = [];
     let prefixAllDone = true;
@@ -351,7 +371,7 @@ class SpeechSession {
     const streaming = !allClausesDone || Boolean(para.liveText);
     const done = !streaming && para.clauses.length > 0 && para.clauses.every(c => c.done);
 
-    return { text, committedText, liveText, done, streaming };
+    return { text, committedText, liveText, done, streaming, refined: false };
   }
 
   buildParagraphSegment(para, paragraphOpen) {
@@ -381,7 +401,58 @@ class SpeechSession {
       target: para.target,
       done: computed.done,
       streaming: computed.streaming,
+      ...(computed.refined ? { refined: true } : {}),
     };
+  }
+
+  maybePolishSealedParagraph(para) {
+    if (!para || !para.sealed || para.polishing || para.polished) return;
+    if (!para.clauses.length || !para.clauses.every(c => c.done)) return;
+    if (this.settings.refineContext === false || !this.keys.gemini || this.closed || this.stopping) return;
+    const polishModel = this.settings.polishModel || '';
+    const liveModel = this.settings.model || DEFAULT_GEMINI_MODEL;
+    if (!polishModel || polishModel === liveModel) return;
+    if ((this.modelHealth.cooldownUntil.get(polishModel) || 0) > Date.now()) return;
+
+    const fullSource = this.paragraphCommittedText(para);
+    const currentTranslation = this.computeParagraphTranslation(para).text;
+    if (weightedTextLen(fullSource) < 12 || !currentTranslation) return;
+
+    para.polishing = true;
+    const controller = new AbortController();
+    this.polishControllers.add(controller);
+    const context = this.context.slice(-2);
+
+    polishTranslation({
+      text: fullSource,
+      currentTranslation,
+      target: para.target,
+      source: this.settings.source,
+      context,
+      model: polishModel,
+      key: this.keys.gemini,
+      signal: controller.signal,
+      fetchImpl: this.fetchImpl,
+    }).then(polished => {
+      this.modelHealth.markSuccess(polishModel);
+      para.polished = true;
+      para.polishing = false;
+      if (this.closed || this.stopping || !polished || polished === currentTranslation) return;
+      para.polishedTranslation = polished;
+      const lastClause = para.clauses[para.clauses.length - 1];
+      if (lastClause) {
+        const entry = this.recentWindow.find(w => w.id === lastClause.clauseId);
+        if (entry && entry.target === para.target) entry.translation = polished;
+      }
+      this.emit(this.buildParagraphTranslationEvent(para, 'translation-refine'));
+    }).catch(error => {
+      para.polishing = false;
+      if (error?.name !== 'AbortError') {
+        this.modelHealth.markFailure(polishModel, error);
+      }
+    }).finally(() => {
+      this.polishControllers.delete(controller);
+    });
   }
 
   canMergeIntoActiveParagraph(target, speaker) {
@@ -457,6 +528,7 @@ class SpeechSession {
         this.emit(this.buildParagraphTranslationEvent(para));
       }
     }
+    this.maybePolishSealedParagraph(para);
   }
 
   commitClause(rawText, start, end, options = {}) {
@@ -581,6 +653,7 @@ class SpeechSession {
     if (shouldSealNow) {
       para.sealed = true;
       this.activeParagraph = null;
+      this.maybePolishSealedParagraph(para);
     } else {
       this.armParagraphSealTimer(para);
     }
@@ -689,6 +762,7 @@ class SpeechSession {
           clause.translation = event.text;
           if (event.done) clause.done = true;
           this.emit(this.buildParagraphTranslationEvent(para));
+          if (event.done && para.sealed) this.maybePolishSealedParagraph(para);
           return;
         }
         if (para.liveClauseId === event.id) {
@@ -1154,6 +1228,21 @@ class SpeechSession {
       this.lastInterimTranslatedText = '';
       return;
     }
+
+    const norm = normalizeForDedupe(text);
+    const now = Date.now();
+    this.recentLiveCommitted = this.recentLiveCommitted.filter(entry => now - entry.ts <= this.liveDedupeWindowMs);
+    if (weightedTextLen(norm) >= 10 && this.recentLiveCommitted.some(entry => entry.norm === norm || entry.norm.includes(norm))) {
+      this.queue.cancel(clauseId);
+      this.clearActiveLiveTail(clauseId);
+      this.pending = null;
+      this.pendingStart = null;
+      this.lastInterimAt = 0;
+      this.lastInterimTranslatedText = '';
+      return;
+    }
+    this.recentLiveCommitted.push({ norm, ts: now });
+    if (this.recentLiveCommitted.length > 6) this.recentLiveCommitted = this.recentLiveCommitted.slice(-6);
 
     this.queue.cancel(clauseId);
     this.commitClause(text, start, end, {
@@ -1797,6 +1886,7 @@ class SpeechSession {
   async setSource(source) {
     if (this.settings.source === source) return;
     this.sealActiveParagraph(true);
+    this.recentLiveCommitted = [];
     if (this.provider() === 'gemini-live') {
       this.settings.source = source;
       if (!this.liveMinimalSetup && !this.stopping && !this.closed) {
@@ -1991,6 +2081,9 @@ class SpeechSession {
     this.livePendingAudio = [];
     this.livePendingAudioBytes = 0;
     this.sttQueue = [];
+    this.recentLiveCommitted = [];
+    for (const controller of this.polishControllers) controller.abort();
+    this.polishControllers.clear();
     for (const controller of this.sttControllers) controller.abort();
     this.sttControllers.clear();
     const waiters = this.sttWaiters.splice(0);

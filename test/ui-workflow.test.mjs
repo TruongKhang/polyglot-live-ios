@@ -208,6 +208,22 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
         if (url.includes(':generateContent')) {
           const match = /models\/([^:]+):generateContent/.exec(url);
           const modelName = decodeURIComponent(match?.[1] || '');
+          const reqBody = JSON.parse(request.postData || '{}');
+          if (reqBody?.generationConfig?.responseMimeType !== 'application/json') {
+            const promptText = String(reqBody?.contents?.[0]?.parts?.[0]?.text || '');
+            const draft = promptText.split('Draft translation:\n')[1] || '';
+            return {
+              status: 200,
+              headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+              body: {
+                candidates: [{
+                  content: {
+                    parts: [{ text: draft.trim() }],
+                  },
+                }],
+              },
+            };
+          }
           summaryAttemptModels.push(modelName);
           if (summaryAttemptModels.length <= 2) {
             return {
@@ -422,7 +438,7 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     assert.match(summaryState.overview, /Team aligned/);
     assert.deepEqual(summaryState.points, ['Started the meeting', 'Confirmed immediate check']);
     assert.deepEqual(summaryState.actions, ['Share status after checking']);
-    assert.deepEqual(summaryAttemptModels, ['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash']);
+    assert.deepEqual(summaryAttemptModels, ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']);
 
     // View full script
     await session.click('#toggle-script-button');

@@ -1056,6 +1056,7 @@ function openSettings() {
   $('deepgram-key').placeholder = config.hasDeepgram ? 'Key saved · leave blank to keep' : 'Your Deepgram API key';
   $('stt-provider').value = config.sttProvider;
   $('gemini-model').value = config.model;
+  $('gemini-polish-model').value = config.polishModel ?? '';
   $('caption-speed').value = String(config.liveInterval ?? 1500);
   $('noise-mode').value = config.noiseMode || 'voice-focus';
   $('refine-context').checked = config.refineContext !== false;
@@ -1081,6 +1082,7 @@ async function saveSettings() {
     target: $('target-language').value,
     sttProvider: $('stt-provider').value,
     model: $('gemini-model').value.trim(),
+    polishModel: $('gemini-polish-model').value.trim(),
     liveInterval: Number($('caption-speed').value),
     noiseMode: $('noise-mode').value || 'voice-focus',
     refineContext: $('refine-context').checked,

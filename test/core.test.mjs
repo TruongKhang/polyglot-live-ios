@@ -6,6 +6,7 @@ import {
   BCP47_LANGUAGES,
   STT_PROVIDERS,
   DEFAULT_GEMINI_MODEL,
+  DEFAULT_POLISH_MODEL,
   TRANSLATION_FALLBACK_MODELS,
   GEMINI_LIVE_STT_MODEL,
   ModelHealthTracker,
@@ -82,12 +83,14 @@ test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization',
   assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini', 'groq', 'deepgram']);
 
   assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
-    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', remember: true, refineContext: true,
+    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', remember: true, refineContext: true,
   });
-  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', liveInterval: '0', noiseMode: 'raw-dialogue', remember: false, refineContext: false });
+  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', remember: false, refineContext: false });
   assert.deepEqual(valid, {
-    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', liveInterval: 0, noiseMode: 'raw-dialogue', remember: false, refineContext: false,
+    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', remember: false, refineContext: false,
   });
+  assert.equal(normalizeSettings({ polishModel: 'gemini-4-hydrogen' }).polishModel, 'gemini-4-hydrogen');
+  assert.equal(normalizeSettings({ polishModel: 'bad-model' }).polishModel, DEFAULT_POLISH_MODEL);
   assert.equal(normalizeSettings({ liveInterval: 1500 }).liveInterval, 1500);
   assert.equal(normalizeSettings({ liveInterval: 5000 }).liveInterval, 5000);
   assert.equal(translationModelForAttempt('gemini-3.5-flash-lite', 2), 'gemini-2.5-flash-lite');
@@ -1664,4 +1667,117 @@ test('SpeechSession settles concurrent pause -> resume -> setLanguages -> stop c
       speech.dispose();
     }
   }
+});
+
+test('Hybrid dual-model polishes sealed paragraphs with polishModel and cools down silently on 503', async () => {
+  class InstantLiveSocket extends EventEmitter {
+    constructor() { super(); this.readyState = 1; queueMicrotask(() => this.emit('open')); }
+    send(raw) { if (JSON.parse(raw).setup) queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} }))); }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  const calls = [];
+  const events = [];
+  let failPolish = false;
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', polishModel: 'gemini-3.8-flash', liveInterval: 0, refineContext: true },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    {
+      WebSocketImpl: InstantLiveSocket,
+      paragraphGapMs: 0,
+      fetchImpl: async url => {
+        const u = String(url);
+        if (u.includes('streamGenerateContent')) {
+          calls.push({ type: 'live', model: /models\/([^:]+)/.exec(u)[1] });
+          return fakeStream([{ candidates: [{ content: { parts: [{ text: 'I exited the car briefly and got caught.' }] }, finishReason: 'STOP' }] }]);
+        }
+        calls.push({ type: 'polish', model: /models\/([^:]+)/.exec(u)[1] });
+        if (failPolish) return new Response('', { status: 503 });
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'I stepped out of the car for a second and got ticketed.' }] }, finishReason: 'STOP' }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    },
+  );
+
+  try {
+    await speech.start(16000, 0);
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '사진 찍는다고 잠깐 차에서 내렸는데 내가 단속에 걸렸어.', finished: true } } }));
+    await new Promise(resolve => setTimeout(resolve, 40));
+    speech.sealActiveParagraph(true);
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    assert.ok(calls.some(c => c.type === 'live' && c.model === 'gemini-3.5-flash-lite'));
+    assert.ok(calls.some(c => c.type === 'polish' && c.model === 'gemini-3.8-flash'));
+    const refined = events.find(e => e.type === 'translation-refine' && e.refined === true);
+    assert.ok(refined);
+    assert.equal(refined.text, 'I stepped out of the car for a second and got ticketed.');
+    assert.ok(!events.some(e => e.type === 'translation-error'));
+
+    failPolish = true;
+    speech.socket.emit('message', JSON.stringify({ serverContent: { inputTranscription: { text: '두 번째 문장도 잘 번역해 줘서 정말 고마워요.', finished: true } } }));
+    await new Promise(resolve => setTimeout(resolve, 40));
+    speech.sealActiveParagraph(true);
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    assert.ok((speech.modelHealth.cooldownUntil.get('gemini-3.8-flash') || 0) > Date.now());
+    assert.ok(!events.some(e => e.type === 'translation-error'));
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('Gemini Live dedupe guard drops late duplicate echo paragraphs while keeping short affirmations', () => {
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', liveInterval: 0 },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { paragraphMerge: false, liveDedupeWindowMs: 8000 },
+  );
+  speech.queue.dispose();
+  speech.queue = { submit() {}, cancel() {}, dispose() {} };
+
+  try {
+    speech.commitLiveSegment('번호판 가린 거 사진 찍는다고 잠깐 차에서 내렸는데 내가 단속에 걸렸어.', 0, 3);
+    speech.commitLiveSegment('번호판 가린 거 사진 찍는다고 잠깐 차에서 내렸는데 내가 단속에 걸렸어.', 3, 4);
+    speech.commitLiveSegment('잠깐 차에서 내렸는데 내가 단속에 걸렸어.', 4, 5);
+    speech.commitLiveSegment('네.', 5, 5.5);
+    speech.commitLiveSegment('네.', 5.5, 6);
+
+    const finals = events.filter(e => e.type === 'segment' && e.segment.final);
+    assert.equal(finals.length, 3);
+    assert.equal(finals[0].segment.text, '번호판 가린 거 사진 찍는다고 잠깐 차에서 내렸는데 내가 단속에 걸렸어.');
+    assert.equal(finals[1].segment.text, '네.');
+    assert.equal(finals[2].segment.text, '네.');
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('summarizeConversation defaults to gemini-3.8-flash and falls back to gemini-3.5-flash-lite', async () => {
+  const modelsCalled = [];
+  const summary = await summarizeConversation({
+    segments: [{ text: '안녕하세요', translation: 'Hello', start: 0, language: 'ko' }],
+    source: 'ko',
+    target: 'en',
+    key: 'gem-key',
+    retryDelayMs: 0,
+    fetchImpl: async url => {
+      const m = decodeURIComponent(/models\/([^:]+):generateContent/.exec(String(url))[1]);
+      modelsCalled.push(m);
+      if (modelsCalled.length <= 2) return new Response('', { status: 503 });
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{ text: JSON.stringify({ title: 'Greeting', overview: 'A quick hello.', keyPoints: ['Said hello'], actionItems: [] }) }],
+          },
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  assert.deepEqual(modelsCalled, ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+  assert.equal(summary.title, 'Greeting');
 });

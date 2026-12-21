@@ -1,6 +1,8 @@
 import {
   LANGUAGES,
   STT_PROVIDERS,
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_POLISH_MODEL,
   GEMINI_LIVE_STT_MODEL,
   translationModelForAttempt,
   normalizeSettings,
@@ -923,7 +925,8 @@ export function createPolyglotBridge(options = {}) {
           segments: record.segments,
           source: record.source,
           target: record.target,
-          model: settings.model,
+          model: settings.polishModel || settings.model || DEFAULT_POLISH_MODEL,
+          fallbackModels: [...new Set([settings.polishModel, settings.model, DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'].filter(Boolean))],
           key: keys.gemini,
           fetchImpl,
         });
