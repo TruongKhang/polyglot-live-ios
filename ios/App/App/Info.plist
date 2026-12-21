@@ -24,13 +24,6 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
-	</dict>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Polyglot Live uses the local network only when you connect to your own Local VoiceBox speech-to-text server on Wi-Fi.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Polyglot Live needs microphone access to transcribe and translate live conversations.</string>
 	<key>UIBackgroundModes</key>

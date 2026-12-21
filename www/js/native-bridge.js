@@ -3,8 +3,6 @@ import {
   STT_PROVIDERS,
   DEFAULT_GEMINI_MODEL,
   DEFAULT_POLISH_MODEL,
-  DEFAULT_VOICEBOX_URL,
-  normalizeVoiceboxUrl,
   GEMINI_LIVE_STT_MODEL,
   translationModelForAttempt,
   normalizeSettings,
@@ -26,7 +24,6 @@ const KEY_PAGES = {
   gemini: 'https://aistudio.google.com/apikey',
   groq: 'https://console.groq.com/keys',
   deepgram: 'https://console.deepgram.com/',
-  voicebox: 'https://github.com/jamiepine/voicebox',
 };
 
 class BridgeEmitter {
@@ -579,18 +576,6 @@ export function createPolyglotBridge(options = {}) {
           throw new Error(`Groq connection failed (HTTP ${groqRes.status}). Check your Groq API key.`);
         }
         return 'Gemini + Groq Whisper connections are working.';
-      }
-
-      if (testSettings.sttProvider === 'voicebox') {
-        const baseUrl = normalizeVoiceboxUrl(testSettings.voiceboxUrl || DEFAULT_VOICEBOX_URL);
-        let vbRes;
-        try {
-          vbRes = await fetchImpl(`${baseUrl}/health`, { signal: timeoutSignal(5000) });
-        } catch {
-          throw new Error(`Could not reach VoiceBox server at ${baseUrl}. Make sure VoiceBox is running.`);
-        }
-        if (!vbRes.ok) throw new Error(`VoiceBox health check failed (HTTP ${vbRes.status}) at ${baseUrl}.`);
-        return 'Gemini + Local VoiceBox Server connections are working.';
       }
 
       if (testSettings.sttProvider === 'deepgram') {

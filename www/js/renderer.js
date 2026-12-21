@@ -69,13 +69,6 @@ const STT_META = {
     footer: 'Powered by Gemini + Deepgram',
     hint: 'Sub-second WebSocket streaming with speaker labels. Note: select Korean explicitly instead of Auto-detect for Korean speech.',
   },
-  voicebox: {
-    title: 'Local VoiceBox STT',
-    detail: 'Free · offline Whisper server',
-    short: 'Gemini + VoiceBox',
-    footer: 'Powered by Gemini + Local VoiceBox',
-    hint: 'Sends speech segments to your local VoiceBox /transcribe server (free offline Whisper; no STT API key needed).',
-  },
 };
 
 const capture = new AudioCapture({
@@ -1046,7 +1039,6 @@ function syncSttProviderUI() {
   const provider = $('stt-provider').value;
   $('groq-key-wrap').hidden = provider !== 'groq';
   $('deepgram-key-wrap').hidden = provider !== 'deepgram';
-  $('voicebox-config-wrap').hidden = provider !== 'voicebox';
   $('stt-provider-hint').textContent = (STT_META[provider] || STT_META['gemini-live']).hint;
 }
 
@@ -1065,8 +1057,6 @@ function openSettings() {
   $('stt-provider').value = config.sttProvider;
   $('gemini-model').value = config.model;
   $('gemini-polish-model').value = config.polishModel ?? '';
-  $('voicebox-url').value = config.voiceboxUrl || 'http://127.0.0.1:17493';
-  $('voicebox-model').value = config.voiceboxModel || 'turbo';
   $('caption-speed').value = String(config.liveInterval ?? 1500);
   $('noise-mode').value = config.noiseMode || 'voice-focus';
   $('refine-context').checked = config.refineContext !== false;
@@ -1093,8 +1083,6 @@ async function saveSettings() {
     sttProvider: $('stt-provider').value,
     model: $('gemini-model').value.trim(),
     polishModel: $('gemini-polish-model').value.trim(),
-    voiceboxUrl: $('voicebox-url').value.trim(),
-    voiceboxModel: $('voicebox-model').value,
     liveInterval: Number($('caption-speed').value),
     noiseMode: $('noise-mode').value || 'voice-focus',
     refineContext: $('refine-context').checked,

@@ -7,9 +7,6 @@ import {
   STT_PROVIDERS,
   DEFAULT_GEMINI_MODEL,
   DEFAULT_POLISH_MODEL,
-  DEFAULT_VOICEBOX_URL,
-  DEFAULT_VOICEBOX_MODEL,
-  normalizeVoiceboxUrl,
   TRANSLATION_FALLBACK_MODELS,
   GEMINI_LIVE_STT_MODEL,
   ModelHealthTracker,
@@ -34,7 +31,6 @@ import {
   transcribeAndTranslateWithGemini,
   transcribeWithGemini,
   transcribeWithGroq,
-  transcribeWithVoicebox,
   TranslationQueue,
   summarizeConversation,
   exportTranscript,
@@ -84,17 +80,15 @@ test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization',
   assert.equal(normalizeLanguageTag('zh-TW'), 'zh-TW');
   assert.equal(normalizeLanguageTag('', 'auto'), 'auto');
 
-  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini', 'groq', 'deepgram', 'voicebox']);
+  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini', 'groq', 'deepgram']);
 
   assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
-    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, voiceboxUrl: DEFAULT_VOICEBOX_URL, voiceboxModel: DEFAULT_VOICEBOX_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', remember: true, refineContext: true,
+    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', remember: true, refineContext: true,
   });
-  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', voiceboxUrl: 'http://192.168.1.50:17493/', voiceboxModel: 'large', liveInterval: '0', noiseMode: 'raw-dialogue', remember: false, refineContext: false });
+  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', remember: false, refineContext: false });
   assert.deepEqual(valid, {
-    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', voiceboxUrl: 'http://192.168.1.50:17493', voiceboxModel: 'large', liveInterval: 0, noiseMode: 'raw-dialogue', remember: false, refineContext: false,
+    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', remember: false, refineContext: false,
   });
-  assert.equal(normalizeVoiceboxUrl('javascript:alert(1)'), DEFAULT_VOICEBOX_URL);
-  assert.equal(normalizeSettings({ sttProvider: 'voicebox', voiceboxModel: 'invalid' }).voiceboxModel, DEFAULT_VOICEBOX_MODEL);
   assert.equal(normalizeSettings({ polishModel: 'gemini-4-hydrogen' }).polishModel, 'gemini-4-hydrogen');
   assert.equal(normalizeSettings({ polishModel: 'bad-model' }).polishModel, DEFAULT_POLISH_MODEL);
   assert.equal(normalizeSettings({ liveInterval: 1500 }).liveInterval, 1500);
@@ -1788,68 +1782,114 @@ test('summarizeConversation defaults to gemini-3.8-flash and falls back to gemin
   assert.equal(summary.title, 'Greeting');
 });
 
-test('transcribeWithVoicebox posts multipart WAV to /transcribe and handles unreachable servers', async () => {
-  let capturedUrl = '';
-  let capturedForm = null;
-  const result = await transcribeWithVoicebox({
-    wav: encodeWav(new Uint8Array(3200), 16000),
-    source: 'ko',
-    url: 'http://192.168.1.50:17493/',
-    model: 'turbo',
-    fetchImpl: async (url, init) => {
-      capturedUrl = String(url);
-      capturedForm = init.body;
-      return new Response(JSON.stringify({ text: '안녕하세요 여러분.' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    },
-  });
-  assert.equal(capturedUrl, 'http://192.168.1.50:17493/transcribe');
-  assert.equal(capturedForm.get('model'), 'turbo');
-  assert.equal(capturedForm.get('format'), 'json');
-  assert.equal(capturedForm.get('language'), 'ko');
-  assert.ok(capturedForm.get('file') instanceof Blob);
-  assert.deepEqual(result, { text: '안녕하세요 여러분.', language: 'ko' });
-
-  await assert.rejects(
-    transcribeWithVoicebox({
-      wav: encodeWav(new Uint8Array(320), 16000),
-      url: 'http://127.0.0.1:17493',
-      fetchImpl: async () => { throw new TypeError('fetch failed'); },
-    }),
-    /Could not reach VoiceBox server/,
+test('orphan fragment coalescing merges tiny fragments into next clause and drops stray 1-syllable noise', async () => {
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', liveInterval: 0 },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { paragraphMerge: true, orphanFlushMs: 40, paragraphGapMs: 5000 },
   );
+  speech.queue.dispose();
+  speech.queue = { submit() {}, cancel() {}, dispose() {} };
+
+  try {
+    assert.equal(speech.commitClause('enway', 0, 0.5), null);
+    assert.equal(events.filter(e => e.type === 'segment').length, 0);
+    speech.commitClause('지금 아직 안 오고 있어요.', 0.6, 2.0);
+    const finals = events.filter(e => e.type === 'segment' && e.segment.final);
+    assert.equal(finals.length, 1);
+    assert.equal(finals[0].segment.text, 'enway 지금 아직 안 오고 있어요.');
+
+    speech.sealActiveParagraph(true);
+    const countBefore = events.filter(e => e.type === 'segment' && e.segment.final).length;
+    assert.equal(speech.commitClause('로', 3, 3.2), null);
+    await new Promise(resolve => setTimeout(resolve, 65));
+    assert.equal(events.filter(e => e.type === 'segment' && e.segment.final).length, countBefore);
+  } finally {
+    speech.dispose();
+  }
 });
 
-test('SpeechSession with voicebox transcribes VAD utterances locally and translates via Gemini', async () => {
+test('applyRefinement rejects cross-chunk bleed and adaptive paragraph seal extends unpunctuated pauses', async () => {
   const events = [];
-  const urls = [];
   const speech = new SpeechSession(
-    { sttProvider: 'voicebox', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', voiceboxUrl: 'http://127.0.0.1:17493', voiceboxModel: 'turbo', liveInterval: 0 },
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', liveInterval: 0 },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { paragraphMerge: true, paragraphGapMs: 60 },
+  );
+  speech.queue.dispose();
+  speech.queue = { submit() {}, cancel() {}, dispose() {} };
+
+  try {
+    speech.recentWindow.push({ id: 'c1', original: '짧은 문장이에요', translation: 'This is a short chunk translation.', target: 'en' });
+    assert.equal(speech.applyRefinement('c1', 'This is a short chunk translation. And here is an entire extra sentence leaked from the next chunk that should never be allowed.', 'en'), false);
+    assert.equal(speech.applyRefinement('c1', 'This is a refined short chunk.', 'en'), true);
+
+    speech.commitClause('여기 앞에 코너에', 0, 1);
+    await new Promise(resolve => setTimeout(resolve, 90));
+    assert.ok(speech.activeParagraph && !speech.activeParagraph.sealed);
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(speech.activeParagraph, null);
+  } finally {
+    speech.dispose();
+  }
+});
+
+test('long-conversation resilience suppresses interim/polish on 429, gates tiny interim deltas, and auto-reconnects Live socket', async () => {
+  const sockets = [];
+  class ReconnectSocket extends EventEmitter {
+    constructor() { super(); this.readyState = 1; sockets.push(this); queueMicrotask(() => this.emit('open')); }
+    send(raw) {
+      if (typeof raw === 'string' && JSON.parse(raw).setup) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+
+  let submitted = 0;
+  const events = [];
+  const speech = new SpeechSession(
+    { sttProvider: 'gemini-live', source: 'ko', target: 'en', model: 'gemini-3.5-flash-lite', polishModel: 'gemini-3.8-flash', liveInterval: 1000, refineContext: true },
     { gemini: 'gem-key' },
     e => events.push(e),
     {
-      fetchImpl: async url => {
-        const u = String(url);
-        urls.push(u);
-        if (u.endsWith('/transcribe')) {
-          return new Response(JSON.stringify({ text: '오늘 회의 시작할게요.' }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        }
-        return fakeStream([{ candidates: [{ content: { parts: [{ text: "Let's start today's meeting." }] }, finishReason: 'STOP' }] }]);
-      },
+      WebSocketImpl: ReconnectSocket,
+      fetchImpl: async () => new Response('', { status: 429, headers: { 'retry-after': '2' } }),
     },
   );
+  const origSubmit = speech.queue.submit.bind(speech.queue);
+  speech.queue.submit = (seg, ctx, att, ord) => {
+    if (!seg.final) { submitted++; return; }
+    return origSubmit(seg, ctx, att, ord);
+  };
+
   try {
     await speech.start(16000, 0);
-    speech.enqueueUtterance({ wav: encodeWav(new Uint8Array(3200), 16000), start: 0, end: 1 });
+    assert.equal(sockets.length, 1);
+
+    speech.maybeSubmitInterim({ id: 'i1', text: '로', final: false, target: 'en' });
+    assert.equal(submitted, 0);
+
+    speech.maybeSubmitInterim({ id: 'i1', text: '안녕하세요', final: false, target: 'en' });
+    assert.equal(submitted, 1);
+    speech.lastInterimAt = 0;
+    speech.maybeSubmitInterim({ id: 'i1', text: '안녕하세요,', final: false, target: 'en' });
+    assert.equal(submitted, 1);
+
+    sockets[0].emit('close');
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(sockets.length, 2);
+    assert.equal(speech.closed, false);
+    assert.ok(!events.some(e => e.type === 'stopped'));
+
+    speech.commitClause('지금 서버 상태를 확인해 볼게요.', 0, 2);
     await new Promise(resolve => setTimeout(resolve, 60));
-    assert.ok(urls.some(u => u === 'http://127.0.0.1:17493/transcribe'));
-    assert.ok(events.some(e => e.type === 'segment' && e.segment.text === '오늘 회의 시작할게요.'));
-    assert.ok(events.some(e => e.type === 'translation' && e.done === true && e.text === "Let's start today's meeting."));
+    assert.ok(speech.interimSuppressedUntil > Date.now());
+    assert.ok(speech.polishSuppressedUntil > Date.now());
   } finally {
     speech.dispose();
   }
