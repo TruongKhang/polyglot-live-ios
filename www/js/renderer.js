@@ -30,6 +30,8 @@ let translationRafId = 0;
 let translationTimerId = 0;
 let scrollTimer = 0;
 let lastScrollAt = 0;
+let programmaticScrollUntil = 0;
+let touchStartY = null;
 
 const pendingTranslationIds = new Set();
 const rows = new Map();
@@ -157,34 +159,47 @@ function resetLevelMeter() {
   }
 }
 
-function scrollToEnd(immediate = false) {
+function setFollow(next, { manual = false } = {}) {
+  follow = Boolean(next);
+  if (!follow && scrollTimer) {
+    clearTimeout(scrollTimer);
+    scrollTimer = 0;
+  }
+  const btn = $('follow-button');
+  if (!btn) return;
+  btn.setAttribute('aria-pressed', String(follow));
+  btn.textContent = follow ? 'Auto-scroll on ↓' : (manual ? 'Auto-scroll off' : 'Jump to latest ↓');
+  btn.classList.toggle('jump-latest', !follow && !manual);
+}
+
+function scrollToEnd(immediate = false, smooth = false) {
   if (!follow) return;
   const scroller = $('transcript-scroll');
   if (!scroller) return;
-  if (immediate) {
-    if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = 0; }
-    lastScrollAt = Date.now();
-    scroller.scrollTop = scroller.scrollHeight;
-    return;
-  }
-  const runScroll = () => {
+  const runScroll = useSmooth => {
     scrollTimer = 0;
     if (!follow) return;
     lastScrollAt = Date.now();
+    programmaticScrollUntil = Date.now() + (useSmooth ? 450 : 80);
     const targetTop = scroller.scrollHeight;
-    if (typeof scroller.scrollTo === 'function') {
+    if (useSmooth && typeof scroller.scrollTo === 'function') {
       scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
     } else {
       scroller.scrollTop = targetTop;
     }
   };
+  if (immediate) {
+    if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = 0; }
+    runScroll(smooth);
+    return;
+  }
   const now = Date.now();
   const wait = 140 - (now - lastScrollAt);
   if (wait <= 0) {
     if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = 0; }
-    runScroll();
+    runScroll(false);
   } else if (!scrollTimer) {
-    scrollTimer = setTimeout(runScroll, wait);
+    scrollTimer = setTimeout(() => runScroll(false), wait);
   }
 }
 
@@ -825,6 +840,7 @@ async function clearConversation(autoStart = false) {
   if (translationRafId) { cancelAnimationFrame(translationRafId); translationRafId = 0; }
   if (translationTimerId) { clearTimeout(translationTimerId); translationTimerId = 0; }
   if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = 0; }
+  setFollow(true);
   pendingTranslationIds.clear();
   rows.clear();
   $('transcript').replaceChildren();
@@ -1287,11 +1303,43 @@ $('pin-button').addEventListener('click', async () => {
 });
 
 $('follow-button').addEventListener('click', () => {
-  follow = !follow;
-  $('follow-button').setAttribute('aria-pressed', String(follow));
-  $('follow-button').textContent = follow ? 'Auto-scroll on ↓' : 'Auto-scroll off';
-  scrollToEnd(true);
+  if (!follow) {
+    setFollow(true);
+    scrollToEnd(true, true);
+  } else {
+    setFollow(false, { manual: true });
+  }
 });
+
+(() => {
+  const scroller = $('transcript-scroll');
+  if (!scroller) return;
+  scroller.addEventListener('wheel', event => {
+    if (follow && event.deltaY < 0) {
+      setFollow(false);
+      scroller.scrollTop = scroller.scrollTop;
+    }
+  }, { passive: true });
+  scroller.addEventListener('touchstart', event => {
+    touchStartY = event.touches?.[0]?.clientY ?? null;
+  }, { passive: true });
+  scroller.addEventListener('touchmove', event => {
+    if (!follow || touchStartY === null) return;
+    const currentY = event.touches?.[0]?.clientY ?? touchStartY;
+    if (currentY - touchStartY > 6) setFollow(false);
+  }, { passive: true });
+  const clearTouch = () => { touchStartY = null; };
+  scroller.addEventListener('touchend', clearTouch, { passive: true });
+  scroller.addEventListener('touchcancel', clearTouch, { passive: true });
+  scroller.addEventListener('scroll', () => {
+    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    if (follow && Date.now() > programmaticScrollUntil && distanceFromBottom > 40) {
+      setFollow(false);
+    } else if (!follow && distanceFromBottom <= 20 && scroller.scrollHeight > scroller.clientHeight + 20) {
+      setFollow(true);
+    }
+  }, { passive: true });
+})();
 
 $('new-session').addEventListener('click', startNewConversationFlow);
 $('cancel-new').addEventListener('click', () => $('new-dialog').close());

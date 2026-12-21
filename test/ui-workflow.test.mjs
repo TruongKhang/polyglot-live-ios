@@ -479,6 +479,55 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     await session.waitFor('document.getElementById("history-count").textContent === "0"');
     assert.equal(await session.eval('document.getElementById("history-empty").hidden'), false);
 
+    // 10. Scroll-up UX: scrolling up pauses auto-scroll so live captions don't yank the user back down.
+    await session.click('#nav-live');
+    await session.waitFor('!document.getElementById("live-view").hidden');
+    await session.eval(`(() => {
+      const feed = document.getElementById('transcript');
+      document.getElementById('empty-state').hidden = true;
+      for (let i = 0; i < 20; i++) {
+        const row = document.createElement('div');
+        row.className = 'caption-row';
+        row.style.minHeight = '100px';
+        row.textContent = 'Past caption row ' + i;
+        feed.appendChild(row);
+      }
+      const scroller = document.getElementById('transcript-scroll');
+      scroller.scrollTop = scroller.scrollHeight;
+    })()`);
+    await session.eval(`(() => {
+      const scroller = document.getElementById('transcript-scroll');
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+    })()`);
+    const pausedScrollState = await session.eval(`(() => ({
+      pressed: document.getElementById('follow-button').getAttribute('aria-pressed'),
+      label: document.getElementById('follow-button').textContent,
+      scrollTop: document.getElementById('transcript-scroll').scrollTop,
+    }))()`);
+    assert.equal(pausedScrollState.pressed, 'false');
+    assert.equal(pausedScrollState.label, 'Jump to latest ↓');
+    assert.equal(pausedScrollState.scrollTop, 0);
+
+    // Inject a new caption while scrolled up and verify scrollTop stays at 0.
+    await session.eval(`(() => {
+      const feed = document.getElementById('transcript');
+      const row = document.createElement('div');
+      row.className = 'caption-row';
+      row.style.minHeight = '100px';
+      row.textContent = 'New incoming caption';
+      feed.appendChild(row);
+    })()`);
+    assert.equal(await session.eval('document.getElementById("transcript-scroll").scrollTop'), 0);
+
+    // Clicking "Jump to latest ↓" re-enables auto-scroll and jumps to bottom.
+    await session.click('#follow-button');
+    await session.waitFor('document.getElementById("follow-button").getAttribute("aria-pressed") === "true"');
+    await session.waitFor(`(() => {
+      const scroller = document.getElementById('transcript-scroll');
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 20;
+    })()`);
+
     assert.deepEqual(session.consoleErrors, []);
     assert.deepEqual(session.pageErrors, []);
   } finally {
