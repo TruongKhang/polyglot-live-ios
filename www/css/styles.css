@@ -490,6 +490,12 @@ main {
   align-items: center;
   gap: 6px;
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.badge:hover {
+  filter: brightness(.97);
+  box-shadow: 0 1px 4px #234f4214;
 }
 
 .badge > span {
@@ -2554,4 +2560,24 @@ dialog select {
   .copy-paragraph-btn {
     opacity: .65;
   }
+}
+
+dialog textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #d5ddd0;
+  border-radius: 10px;
+  padding: 8px 11px;
+  font: inherit;
+  font-size: 13px;
+  color: #1f2b22;
+  background: #fff;
+  resize: vertical;
+  min-height: 52px;
+}
+
+dialog textarea:focus {
+  outline: none;
+  border-color: #4f7942;
+  box-shadow: 0 0 0 3px rgba(109, 148, 81, 0.16);
 }

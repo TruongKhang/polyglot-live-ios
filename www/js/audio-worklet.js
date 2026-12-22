@@ -1,4 +1,69 @@
-/* Capture mono PCM in 64 ms packets. AudioContext handles device resampling. */
+/* Capture mono PCM in 64 ms packets with STFT decision-directed Wiener denoiser + voice gate. */
+const FFT_SIZE = 256;
+const FFT_HALF = FFT_SIZE >> 1;
+const FFT_HOP = 128;
+
+const BIT_REV = new Uint16Array(FFT_SIZE);
+for (let i = 0; i < FFT_SIZE; i++) {
+  let x = i;
+  let r = 0;
+  for (let b = 0; b < 8; b++) {
+    r = (r << 1) | (x & 1);
+    x >>= 1;
+  }
+  BIT_REV[i] = r;
+}
+
+const SQRT_HANN = new Float32Array(FFT_SIZE);
+for (let i = 0; i < FFT_SIZE; i++) {
+  SQRT_HANN[i] = Math.sin((Math.PI * (i + 0.5)) / FFT_SIZE);
+}
+
+const TWIDDLE_COS = new Float32Array(FFT_HALF);
+const TWIDDLE_SIN = new Float32Array(FFT_HALF);
+for (let i = 0; i < FFT_HALF; i++) {
+  const angle = (-2 * Math.PI * i) / FFT_SIZE;
+  TWIDDLE_COS[i] = Math.cos(angle);
+  TWIDDLE_SIN[i] = Math.sin(angle);
+}
+
+function fft256(re, im, inverse) {
+  for (let i = 0; i < FFT_SIZE; i++) {
+    const j = BIT_REV[i];
+    if (j > i) {
+      const tr = re[i]; re[i] = re[j]; re[j] = tr;
+      const ti = im[i]; im[i] = im[j]; im[j] = ti;
+    }
+  }
+  const sign = inverse ? -1 : 1;
+  for (let size = 2; size <= FFT_SIZE; size <<= 1) {
+    const half = size >> 1;
+    const step = FFT_SIZE / size;
+    for (let i = 0; i < FFT_SIZE; i += size) {
+      for (let k = 0; k < half; k++) {
+        const tw = k * step;
+        const wr = TWIDDLE_COS[tw];
+        const wi = sign * TWIDDLE_SIN[tw];
+        const p = i + k;
+        const q = p + half;
+        const qr = re[q] * wr - im[q] * wi;
+        const qi = re[q] * wi + im[q] * wr;
+        re[q] = re[p] - qr;
+        im[q] = im[p] - qi;
+        re[p] += qr;
+        im[p] += qi;
+      }
+    }
+  }
+  if (inverse) {
+    const invN = 1 / FFT_SIZE;
+    for (let i = 0; i < FFT_SIZE; i++) {
+      re[i] *= invN;
+      im[i] *= invN;
+    }
+  }
+}
+
 function makeHighpass(cutoffHz, sr, q) {
   const omega = (2 * Math.PI * Math.min(cutoffHz, sr * 0.45)) / sr;
   const cos = Math.cos(omega);
@@ -44,26 +109,40 @@ class PcmGateCore {
   constructor(options = {}) {
     this.buffer = new Int16Array(1024);
     this.index = 0;
-    this.noiseMode = options.noiseMode === 'raw-dialogue'
-      ? 'raw-dialogue'
-      : (options.noiseMode === 'voice-focus' ? 'voice-focus' : 'passthrough');
+    this.noiseMode = options.noiseMode || 'passthrough';
     this.sr = typeof options.sampleRate === 'number' && options.sampleRate > 0 ? options.sampleRate : 16000;
     this.onPacket = typeof options.onPacket === 'function' ? options.onPacket : null;
     this.initVoiceGate();
   }
 
-  setNoiseMode(noiseMode) {
-    const nextMode = noiseMode === 'raw-dialogue' ? 'raw-dialogue' : 'voice-focus';
+  emitPacket(msg, packetsOut) {
+    if (packetsOut) packetsOut.push(msg);
+    if (this.onPacket) this.onPacket(msg);
+  }
+
+  setNoiseMode(rawMode) {
+    const nextMode = rawMode === 'raw-dialogue' ? 'raw-dialogue' : 'voice-focus';
     if (nextMode === 'voice-focus' && this.noiseMode !== 'voice-focus') {
       this.initVoiceGate();
     }
     this.noiseMode = nextMode;
   }
 
+  flush() {
+    if (this.index) {
+      const tail = this.buffer.slice(0, this.index);
+      const msg = { audio: tail.buffer, level: 0, flushed: true };
+      this.index = 0;
+      this.emitPacket(msg);
+      return msg;
+    }
+    const msg = { flushed: true };
+    this.emitPacket(msg);
+    return msg;
+  }
+
   initVoiceGate() {
     const sr = this.sr;
-    // Cascaded 300 Hz high-pass (4th-order Butterworth) + 3400 Hz low-pass sidechain
-    // voice-energy estimator for robust low-frequency hum and music rejection.
     this.hp1 = makeHighpass(300, sr, 0.5411961);
     this.hp2 = makeHighpass(300, sr, 1.3065630);
     this.lp = makeLowpass(3400, sr, Math.SQRT1_2);
@@ -71,37 +150,129 @@ class PcmGateCore {
     this.minFloor = 0.0015;
     this.maxFloor = 0.06;
     this.minSpeechRms = 0.0055;
-    this.floorGain = 0.18; // ~ -15 dB soft attenuation, never hard-zeroed
+    this.floorGain = 0.18;
     this.currentGain = 1.0;
     this.targetGain = 1.0;
-    this.hangSamples = Math.round(0.256 * sr); // 256 ms hang-time
+    this.hangSamples = Math.round(0.28 * sr);
     this.hangRemaining = 0;
     this.attackAlpha = 1 - Math.exp(-1 / (0.004 * sr));
-    this.releaseAlpha = 1 - Math.exp(-1 / (0.045 * sr));
-    this.windowSamples = Math.round(0.5 * sr); // 500 ms lower-quartile noise-floor window
+    this.releaseAlpha = 1 - Math.exp(-1 / (0.05 * sr));
+    this.windowSamples = Math.round(0.5 * sr);
     this.windowAccum = 0;
     this.windowValues = [];
-  }
 
-  emitPacket(packet, packetsOut = null) {
-    if (packetsOut) packetsOut.push(packet);
-    this.onPacket?.(packet);
-  }
+    this.stftIn = new Float32Array(FFT_SIZE);
+    this.stftOut = new Float32Array(FFT_SIZE);
+    this.stftHopOut = new Float32Array(FFT_HOP);
+    this.fftRe = new Float32Array(FFT_SIZE);
+    this.fftIm = new Float32Array(FFT_SIZE);
+    this.noisePsd = new Float32Array(FFT_HALF + 1);
+    this.prevCleanPsd = new Float32Array(FFT_HALF + 1);
+    this.binGain = new Float32Array(FFT_HALF + 1);
+    this.smoothGain = new Float32Array(FFT_HALF + 1);
+    this.binFloor = new Float32Array(FFT_HALF + 1);
+    this.stftFrames = 0;
+    this.stftPos = 0;
 
-  flush() {
-    let packet;
-    if (this.index) {
-      const tail = this.buffer.slice(0, this.index);
-      packet = { audio: tail.buffer, level: 0, flushed: true };
-      this.index = 0;
-    } else {
-      packet = { flushed: true };
+    const binHz = sr / FFT_SIZE;
+    this.lowVoiceBin = Math.max(1, Math.floor(300 / binHz));
+    this.highVoiceBin = Math.min(FFT_HALF, Math.ceil(3400 / binHz));
+    for (let k = 0; k <= FFT_HALF; k++) {
+      const hz = k * binHz;
+      if (hz < 150) this.binFloor[k] = 0.35;
+      else if (hz >= 300 && hz <= 3400) this.binFloor[k] = 0.45;
+      else this.binFloor[k] = 0.38;
+      this.noisePsd[k] = 1e-6;
     }
-    this.onPacket?.(packet);
-    return packet;
   }
 
-  processSlice(channel, start, end, packetsOut = null) {
+  runStftFrame(frameIsSpeech) {
+    const re = this.fftRe;
+    const im = this.fftIm;
+    for (let i = 0; i < FFT_SIZE; i++) {
+      re[i] = this.stftIn[i] * SQRT_HANN[i];
+      im[i] = 0;
+    }
+    fft256(re, im, false);
+
+    this.stftFrames++;
+    const warming = this.stftFrames <= 10;
+    const ddAlpha = 0.96;
+
+    let logGeo = 0;
+    let arith = 0;
+    let voicePow = 0;
+    let noisePow = 0;
+
+    for (let k = 0; k <= FFT_HALF; k++) {
+      const psd = re[k] * re[k] + im[k] * im[k];
+      if (warming) {
+        const wAlpha = 1 / this.stftFrames;
+        this.noisePsd[k] = Math.max(1e-7, this.noisePsd[k] * (1 - wAlpha) + psd * wAlpha);
+      } else {
+        const nPrev = this.noisePsd[k];
+        if (psd < nPrev) {
+          this.noisePsd[k] = Math.max(1e-7, nPrev * 0.85 + psd * 0.15);
+        } else if (!frameIsSpeech) {
+          this.noisePsd[k] = Math.max(1e-7, nPrev * 0.97 + psd * 0.03);
+        } else {
+          this.noisePsd[k] = Math.max(1e-7, nPrev * 0.998 + psd * 0.002);
+        }
+      }
+
+      const n = this.noisePsd[k];
+      const postSnr = Math.max(0, psd / n - 1);
+      const priorSnr = ddAlpha * (this.prevCleanPsd[k] / n) + (1 - ddAlpha) * postSnr;
+      let g = priorSnr / (priorSnr + 1);
+      if (g < this.binFloor[k]) g = this.binFloor[k];
+      if (g > 1) g = 1;
+      this.binGain[k] = g;
+      this.prevCleanPsd[k] = psd * g * g;
+
+      if (k >= this.lowVoiceBin && k <= this.highVoiceBin) {
+        const safeP = Math.max(psd, 1e-10);
+        logGeo += Math.log(safeP);
+        arith += safeP;
+        voicePow += psd;
+        noisePow += n;
+      }
+    }
+
+    this.smoothGain[0] = this.binGain[0];
+    this.smoothGain[FFT_HALF] = this.binGain[FFT_HALF];
+    for (let k = 1; k < FFT_HALF; k++) {
+      const s = 0.2 * this.binGain[k - 1] + 0.6 * this.binGain[k] + 0.2 * this.binGain[k + 1];
+      this.smoothGain[k] = this.binGain[k] > 0.85 ? this.binGain[k] : s;
+    }
+
+    for (let k = 0; k <= FFT_HALF; k++) {
+      const g = this.smoothGain[k];
+      re[k] *= g;
+      im[k] *= g;
+      if (k > 0 && k < FFT_HALF) {
+        const mirror = FFT_SIZE - k;
+        re[mirror] *= g;
+        im[mirror] *= g;
+      }
+    }
+
+    fft256(re, im, true);
+
+    for (let i = 0; i < FFT_HOP; i++) {
+      this.stftHopOut[i] = this.stftOut[i] + re[i] * SQRT_HANN[i];
+    }
+    for (let i = 0; i < FFT_HOP; i++) {
+      this.stftOut[i] = this.stftOut[i + FFT_HOP] + re[i + FFT_HOP] * SQRT_HANN[i + FFT_HOP];
+      this.stftOut[i + FFT_HOP] = 0;
+    }
+
+    const vBins = Math.max(1, this.highVoiceBin - this.lowVoiceBin + 1);
+    const flatness = arith > 0 ? Math.exp(logGeo / vBins) / (arith / vBins) : 1;
+    const bandSnr = noisePow > 0 ? voicePow / noisePow : 0;
+    return { flatness, bandSnr };
+  }
+
+  processSlice(channel, start, end, packetsOut) {
     const len = end - start;
     if (len <= 0) return 0;
 
@@ -133,8 +304,6 @@ class PcmGateCore {
     const voiceRms = Math.min(Math.sqrt(voiceEnergy / len), rms);
     const voiceRatio = voiceRms / Math.max(rms, 1e-6);
 
-    // Track 500 ms lower-quartile (25th-percentile) voice-band energy so steady
-    // cafe noise and rhythmic music raise the floor without drifting on speech peaks.
     if (voiceRms > 0) this.windowValues.push(voiceRms);
     this.windowAccum += len;
     if (this.windowAccum >= this.windowSamples) {
@@ -144,7 +313,7 @@ class PcmGateCore {
         const blend = q25 < this.voiceNoiseFloor ? 0.5 : 0.6;
         this.voiceNoiseFloor = Math.max(
           this.minFloor,
-          Math.min(this.maxFloor, this.voiceNoiseFloor * (1 - blend) + q25 * blend)
+          Math.min(this.maxFloor, this.voiceNoiseFloor * (1 - blend) + q25 * blend),
         );
         this.windowValues.length = 0;
       }
@@ -153,11 +322,41 @@ class PcmGateCore {
 
     const startThreshold = Math.max(this.minSpeechRms, this.voiceNoiseFloor * 2.2);
     const sustainThreshold = Math.max(this.minSpeechRms * 0.65, this.voiceNoiseFloor * 1.55);
-
     const active = this.hangRemaining > 0;
     const threshold = active ? sustainThreshold : startThreshold;
     const ratioThreshold = active ? 0.25 : 0.35;
-    const isSpeech = voiceRms >= threshold && voiceRatio >= ratioThreshold;
+    let isSpeech = voiceRms >= threshold && voiceRatio >= ratioThreshold;
+
+    let outEnergy = 0;
+    for (let i = start; i < end; i++) {
+      const sample = Math.max(-1, Math.min(1, channel[i]));
+      if (this.stftPos === 0) {
+        this.stftIn.copyWithin(0, FFT_HOP);
+      }
+      this.stftIn[FFT_HOP + this.stftPos] = sample;
+      const outSampleRaw = this.stftHopOut[this.stftPos];
+      this.stftPos++;
+
+      const alpha = this.targetGain > this.currentGain ? this.attackAlpha : this.releaseAlpha;
+      this.currentGain += (this.targetGain - this.currentGain) * alpha;
+      const outSample = Math.max(-1, Math.min(1, outSampleRaw * this.currentGain));
+      this.buffer[this.index++] = outSample < 0 ? outSample * 32768 : outSample * 32767;
+      outEnergy += outSample * outSample;
+
+      if (this.index === this.buffer.length) {
+        this.emitPacket({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
+        this.buffer = new Int16Array(1024);
+        this.index = 0;
+      }
+
+      if (this.stftPos === FFT_HOP) {
+        const spec = this.runStftFrame(isSpeech);
+        if (this.stftFrames > 10 && spec.flatness > 0.72 && spec.bandSnr < 3.0) {
+          isSpeech = false;
+        }
+        this.stftPos = 0;
+      }
+    }
 
     if (isSpeech) {
       this.hangRemaining = this.hangSamples;
@@ -167,27 +366,13 @@ class PcmGateCore {
         this.hangRemaining = Math.max(0, this.hangRemaining - len);
       }
       this.targetGain = this.hangRemaining > 0 ? 1.0 : this.floorGain;
-
-      const alpha = voiceRms < this.voiceNoiseFloor ? 0.1 : (voiceRatio < 0.35 ? 0.04 : 0.02);
+      const fAlpha = voiceRms < this.voiceNoiseFloor ? 0.1 : (voiceRatio < 0.35 ? 0.04 : 0.02);
       this.voiceNoiseFloor = Math.max(
         this.minFloor,
-        Math.min(this.maxFloor, this.voiceNoiseFloor * (1 - alpha) + voiceRms * alpha)
+        Math.min(this.maxFloor, this.voiceNoiseFloor * (1 - fAlpha) + voiceRms * fAlpha),
       );
     }
 
-    let outEnergy = 0;
-    for (let i = start; i < end; i++) {
-      const alpha = this.targetGain > this.currentGain ? this.attackAlpha : this.releaseAlpha;
-      this.currentGain += (this.targetGain - this.currentGain) * alpha;
-      const sample = Math.max(-1, Math.min(1, channel[i] * this.currentGain));
-      this.buffer[this.index++] = sample < 0 ? sample * 32768 : sample * 32767;
-      outEnergy += sample * sample;
-      if (this.index === this.buffer.length) {
-        this.emitPacket({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
-        this.buffer = new Int16Array(1024);
-        this.index = 0;
-      }
-    }
     return outEnergy;
   }
 

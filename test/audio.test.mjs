@@ -153,8 +153,8 @@ test('PcmGateCore voice-focus attenuates steady low-frequency hum near floorGain
     lastHumRms = rmsOfInt16(new Int16Array(out[out.length - 1].audio));
   }
   const humRatio = lastHumRms / inputHumRms;
-  assert.ok(humRatio < 0.25, `expected steady hum to be attenuated near 0.18, got ${humRatio.toFixed(3)}`);
-  assert.ok(humRatio > 0.12, `expected soft attenuation (never hard-zeroed), got ${humRatio.toFixed(3)}`);
+  assert.ok(humRatio < 0.25, `expected steady hum to be attenuated by Wiener + gate, got ${humRatio.toFixed(3)}`);
+  assert.ok(humRatio > 0.04, `expected soft attenuation (never hard-zeroed), got ${humRatio.toFixed(3)}`);
 
   let inputSpeechRms = 0;
   let lastSpeechRms = 0;
@@ -173,7 +173,7 @@ test('PcmGateCore voice-focus attenuates steady low-frequency hum near floorGain
     lastSpeechRms = rmsOfInt16(new Int16Array(out[out.length - 1].audio));
   }
   const speechRatio = lastSpeechRms / inputSpeechRms;
-  assert.ok(speechRatio > 0.92, `expected speech-band signal at full level, got ${speechRatio.toFixed(3)}`);
+  assert.ok(speechRatio > 0.85, `expected speech-band signal near full level, got ${speechRatio.toFixed(3)}`);
 
   // Switching to raw-dialogue via setNoiseMode or worklet 'config' passes low-frequency hum unattenuated.
   const { Processor, output } = loadWorkletProcessor(16000);

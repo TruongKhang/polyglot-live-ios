@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Polyglot Live">
   <meta name="theme-color" content="#234f42">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor://localhost; script-src 'self' capacitor://localhost; style-src 'self' capacitor://localhost; img-src 'self' data: capacitor://localhost; connect-src 'self' capacitor://localhost https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://api.groq.com wss://api.deepgram.com ws://127.0.0.1:* http://127.0.0.1:*; media-src 'self' blob: capacitor://localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor://localhost; script-src 'self' capacitor://localhost; style-src 'self' capacitor://localhost; img-src 'self' data: capacitor://localhost; connect-src 'self' capacitor://localhost https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://api.groq.com wss://api.deepgram.com wss://stt-rt.soniox.com ws://127.0.0.1:* http://127.0.0.1:*; media-src 'self' blob: capacitor://localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Polyglot Live</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="mark.svg" type="image/svg+xml">
@@ -79,7 +79,7 @@
         <button class="icon-button sidebar-toggle" id="sidebar-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="sidebar"><svg><use href="#i-menu"/></svg></button>
         <div class="breadcrumb">Workspace <span>/</span> <strong id="breadcrumb-current">Live conversation</strong></div>
       </div>
-      <div class="topbar-actions"><span id="connection-badge" class="badge"><span></span>Setup needed</span><button class="icon-button" id="pin-button" type="button" title="Keep screen awake" aria-label="Keep screen awake" aria-pressed="false"><svg><use href="#i-pin"/></svg></button></div>
+      <div class="topbar-actions"><button type="button" id="connection-badge" class="badge" title="Open API connection settings"><span></span>Setup needed</button><button class="icon-button" id="pin-button" type="button" title="Keep screen awake" aria-label="Keep screen awake" aria-pressed="false"><svg><use href="#i-pin"/></svg></button></div>
     </header>
 
     <div class="view-pane" id="live-view">
@@ -224,9 +224,11 @@
       <label class="settings-label" for="stt-provider">Speech-to-text service <span>Free options</span></label>
       <select id="stt-provider">
         <option value="gemini-live">Gemini Live Streaming (Free tier · real-time while speaking)</option>
+        <option value="gemini-live-translate">Gemini Live Translate (Single-hop · fastest direct translation)</option>
         <option value="gemini">Gemini Audio (Free tier · pause-based single call)</option>
         <option value="groq">Groq Whisper (Free daily tier)</option>
         <option value="deepgram">Deepgram Nova-3 ($200 free credit)</option>
+        <option value="soniox">Soniox Real-Time (Unified STT + Translation · paid API)</option>
       </select>
       <p class="field-hint stt-provider-hint" id="stt-provider-hint"></p>
 
@@ -246,6 +248,15 @@
         </div>
         <input id="deepgram-key" type="password" autocomplete="off" spellcheck="false" placeholder="Your Deepgram API key">
         <p class="field-hint">$200 free credit at console.deepgram.com (no credit card). Best for sub-second streaming; choose Korean explicitly instead of Auto-detect for Korean speech.</p>
+      </div>
+
+      <div id="soniox-key-wrap" hidden>
+        <div class="settings-label-row">
+          <label class="settings-label" for="soniox-key">Soniox API key <span>Unified STT + Translation (stt-rt-v6)</span></label>
+          <button id="open-soniox-key" class="key-link-button" data-key-provider="soniox" type="button">Get Soniox key ↗</button>
+        </div>
+        <input id="soniox-key" type="password" autocomplete="off" spellcheck="false" placeholder="Your Soniox API key">
+        <p class="field-hint">Single-connection streaming STT + translation with native mid-sentence code-switching &amp; speaker diarization.</p>
       </div>
 
       <div class="settings-two-col">
@@ -284,6 +295,10 @@
         <option value="raw-dialogue">Raw studio · quiet room / distant speakers</option>
       </select>
       <p class="field-hint">Voice focus applies noise suppression and a speech-band filter to ignore music and ambient hum.</p>
+
+      <label class="settings-label" for="custom-vocabulary">Custom vocabulary / glossary <span>Optional · comma or newline separated</span></label>
+      <textarea id="custom-vocabulary" rows="2" spellcheck="false" placeholder="e.g. Kubernetes, sprint planning, 번호판, Polyglot Live"></textarea>
+      <p class="field-hint">Helps speech recognition and translation keep domain terms, acronyms, and names accurate.</p>
 
       <label class="checkbox-label"><input id="refine-context" type="checkbox"><span>Gradually refine previous captions as new context arrives</span></label>
       <label class="checkbox-label"><input id="remember-keys" type="checkbox"><span>Remember API keys with on-device encryption (iOS Keychain / AES-GCM)</span></label>

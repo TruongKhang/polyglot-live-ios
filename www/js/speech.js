@@ -4,7 +4,12 @@ import {
   TRANSLATION_FALLBACK_MODELS,
   ModelHealthTracker,
   GEMINI_LIVE_STT_MODEL,
+  GEMINI_LIVE_TRANSLATE_MODEL,
+  LANGUAGES,
   toBcp47,
+  toIso6391,
+  parseCustomVocabulary,
+  computeStablePrefix,
   bytesToBase64,
   filterNonSpeechTranscript,
   mergeTranscript,
@@ -241,6 +246,18 @@ class SpeechSession {
     this.liveModelCommittedOffset = 0;
     this.liveInterimText = '';
     this.liveIdleInterimPrefix = '';
+    this.liveOutputTransBuffer = '';
+    this.liveOutputCommittedOffset = 0;
+    this.liveModelOutputCommittedOffset = 0;
+    this.lastCommittedParagraphId = null;
+    this.sonioxFinalOrig = '';
+    this.sonioxFinalTrans = '';
+    this.sonioxInterimOrig = '';
+    this.sonioxInterimTrans = '';
+    this.sonioxSpeaker = null;
+    this.sonioxLanguage = '';
+    this.sonioxStartMs = null;
+    this.sonioxEndMs = null;
     this.liveReady = false;
     this.liveMinimalSetup = false;
     this.liveNeedsReconnect = false;
@@ -275,6 +292,7 @@ class SpeechSession {
           source: this.settings.source,
           recentChunks,
           refineContext: useRefinement,
+          customVocabulary: this.settings.customVocabulary,
           model: chosenModel,
           firstByteTimeoutMs,
           timeoutMs,
@@ -375,7 +393,13 @@ class SpeechSession {
     }
 
     if (para.liveText && para.liveTranslation) {
-      liveParts.push(para.liveTranslation);
+      if (para.liveStablePrefix && para.liveTranslation.startsWith(para.liveStablePrefix)) {
+        committedParts.push(para.liveStablePrefix);
+        const tail = para.liveTranslation.slice(para.liveStablePrefix.length).trimStart();
+        if (tail) liveParts.push(tail);
+      } else {
+        liveParts.push(para.liveTranslation);
+      }
     }
 
     const committedText = joinTextParts(committedParts);
@@ -444,6 +468,7 @@ class SpeechSession {
       target: para.target,
       source: this.settings.source,
       context,
+      customVocabulary: this.settings.customVocabulary,
       model: polishModel,
       key: this.keys.gemini,
       signal: controller.signal,
@@ -862,7 +887,18 @@ class SpeechSession {
           return;
         }
         if (para.liveClauseId === event.id) {
-          para.liveTranslation = event.text;
+          const nextText = String(event.text || '');
+          if (para.liveStablePrefix && !nextText.startsWith(para.liveStablePrefix)) {
+            para.liveStablePrefix = '';
+          }
+          if (para.livePrevTranslation) {
+            const agreed = computeStablePrefix(para.livePrevTranslation, nextText, 2);
+            if (agreed && agreed.length > (para.liveStablePrefix || '').length && nextText.startsWith(agreed)) {
+              para.liveStablePrefix = agreed;
+            }
+          }
+          para.livePrevTranslation = nextText;
+          para.liveTranslation = nextText;
           this.emit({
             ...this.buildParagraphTranslationEvent(para),
             done: false,
@@ -934,6 +970,18 @@ class SpeechSession {
     this.maxEndTime = this.offset;
     this.audioSecondsSent = 0;
 
+    if (this.provider() === 'gemini-live-translate') {
+      await this.connectGeminiLive();
+      this.emit({ type: 'connected', provider: this.effectiveProvider });
+      return;
+    }
+
+    if (this.provider() === 'soniox') {
+      await this.connectSoniox();
+      this.emit({ type: 'connected', provider: this.effectiveProvider });
+      return;
+    }
+
     if (this.provider() === 'gemini-live') {
       try {
         await this.connectGeminiLive();
@@ -964,6 +1012,30 @@ class SpeechSession {
   }
 
   buildGeminiLiveSetup(minimal = false) {
+    if (this.provider() === 'gemini-live-translate') {
+      const targetCode = this.settings.target || 'en';
+      const targetName = LANGUAGES[targetCode] || targetCode;
+      const vocab = parseCustomVocabulary(this.settings.customVocabulary).slice(0, 60);
+      const glossaryLine = vocab.length ? ` Domain glossary / proper nouns (preserve accurately): ${vocab.join(', ')}.` : '';
+      const setup = {
+        model: `models/${GEMINI_LIVE_TRANSLATE_MODEL}`,
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          translationConfig: {
+            targetLanguageCode: minimal ? targetCode : (toBcp47(targetCode) || targetCode),
+          },
+        },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+      };
+      if (!minimal) {
+        setup.systemInstruction = {
+          parts: [{ text: `Translate spoken dialogue naturally and accurately into ${targetName}.${glossaryLine} Never answer questions; only translate what is spoken.` }],
+        };
+      }
+      return { setup };
+    }
+
     if (minimal) {
       return {
         setup: {
@@ -977,6 +1049,8 @@ class SpeechSession {
     const inputAudioTranscription = { mode: 'VERBATIM' };
     const bcp47 = toBcp47(this.settings.source);
     if (bcp47) inputAudioTranscription.languageCodes = [bcp47];
+    const vocab = parseCustomVocabulary(this.settings.customVocabulary);
+    if (vocab.length) inputAudioTranscription.customVocabulary = vocab.slice(0, 1000);
 
     return {
       setup: {
@@ -987,8 +1061,8 @@ class SpeechSession {
           activityHandling: 'NO_INTERRUPTION',
           automaticActivityDetection: {
             disabled: false,
-            startOfSpeechSensitivity: this.settings.noiseMode === 'raw-dialogue' ? 'START_SENSITIVITY_HIGH' : 'START_SENSITIVITY_MEDIUM',
-            endOfSpeechSensitivity: 'END_SENSITIVITY_MEDIUM',
+            startOfSpeechSensitivity: this.settings.noiseMode === 'raw-dialogue' ? 'START_SENSITIVITY_HIGH' : 'START_SENSITIVITY_LOW',
+            endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
             prefixPaddingMs: 300,
             silenceDurationMs: 650,
           },
@@ -1186,7 +1260,7 @@ class SpeechSession {
   }
 
   async reconnectGeminiLive() {
-    if (this.reconnecting || this.stopping || this.closed || this.paused || this.provider() !== 'gemini-live') return;
+    if (this.reconnecting || this.stopping || this.closed || this.paused || (this.provider() !== 'gemini-live' && this.provider() !== 'gemini-live-translate')) return;
     this.reconnecting = true;
     const oldSocket = this.socket;
     this.socket = null;
@@ -1265,14 +1339,46 @@ class SpeechSession {
       updated = true;
     }
 
+    if (typeof sc.outputTranscription?.text === 'string' && this.provider() === 'gemini-live-translate') {
+      const incoming = sc.outputTranscription.text;
+      if (
+        this.liveOutputTransBuffer
+        && incoming.length >= 20
+        && incoming.slice(0, 20).toLowerCase() === this.liveOutputTransBuffer.slice(0, 20).toLowerCase()
+      ) {
+        this.liveOutputTransBuffer = incoming;
+      } else {
+        const tail = this.liveOutputTransBuffer;
+        let overlap = 0;
+        if (tail && incoming) {
+          const maxOv = Math.min(tail.length, incoming.length, 80);
+          for (let k = maxOv; k >= 10; k--) {
+            if (tail.slice(-k).toLowerCase() === incoming.slice(0, k).toLowerCase()) {
+              overlap = k;
+              break;
+            }
+          }
+        }
+        this.liveOutputTransBuffer = overlap > 0
+          ? tail + incoming.slice(overlap)
+          : mergeTranscript(tail, incoming);
+      }
+      updated = true;
+    }
+
     if (Array.isArray(sc.modelTurn?.parts)) {
       let delta = '';
       for (const part of sc.modelTurn.parts) {
         if (typeof part?.text === 'string' && !part.thought) delta += part.text;
       }
       if (delta) {
-        this.liveModelTurnBuffer = mergeTranscript(this.liveModelTurnBuffer, delta);
-        if (!this.liveRawTurnBuffer) updated = true;
+        if (this.provider() === 'gemini-live-translate') {
+          if (!this.liveOutputTransBuffer) this.liveModelTurnBuffer = mergeTranscript(this.liveModelTurnBuffer, delta);
+          updated = true;
+        } else {
+          this.liveModelTurnBuffer = mergeTranscript(this.liveModelTurnBuffer, delta);
+          if (!this.liveRawTurnBuffer) updated = true;
+        }
       }
     }
 
@@ -1282,9 +1388,13 @@ class SpeechSession {
     }
 
     if (updated) {
-      this.commitCompletedLiveSentences(nowTime);
-      if (this.combinedLiveText()) this.emitLiveInterim(nowTime);
-      else this.clearActiveLiveTail(this.pendingId);
+      if (this.provider() === 'gemini-live-translate') {
+        this.emitLiveInterim(nowTime);
+      } else {
+        this.commitCompletedLiveSentences(nowTime);
+        if (this.combinedLiveText()) this.emitLiveInterim(nowTime);
+        else this.clearActiveLiveTail(this.pendingId);
+      }
     }
 
     const turnEnded = sc.inputTranscription?.finished === true
@@ -1311,8 +1421,14 @@ class SpeechSession {
   }
 
   uncommittedLiveConfirmed() {
+    if (this.provider() === 'gemini-live-translate') return this.liveRawTurnBuffer.slice(this.liveCommittedOffset);
     if (this.liveRawTurnBuffer) return this.liveRawTurnBuffer.slice(this.liveCommittedOffset);
     return this.liveModelTurnBuffer.slice(this.liveModelCommittedOffset);
+  }
+
+  currentLiveDirectTranslation() {
+    if (this.liveOutputTransBuffer) return this.liveOutputTransBuffer.slice(this.liveOutputCommittedOffset).trim();
+    return this.liveModelTurnBuffer.slice(this.liveModelOutputCommittedOffset).trim();
   }
 
   combinedLiveText() {
@@ -1351,13 +1467,16 @@ class SpeechSession {
     if (this.recentLiveCommitted.length > 6) this.recentLiveCommitted = this.recentLiveCommitted.slice(-6);
 
     this.queue.cancel(clauseId);
-    this.commitClause(text, start, end, {
+    const directTrans = this.provider() === 'gemini-live-translate' ? this.currentLiveDirectTranslation() : '';
+    const committedSeg = this.commitClause(text, start, end, {
       clauseId,
       speaker: null,
       language: this.settings.source === 'auto' ? 'auto' : this.settings.source,
       target: this.settings.target,
       unconfirmed,
+      ...(directTrans ? { initialTranslation: directTrans, initialDone: true } : {}),
     });
+    if (committedSeg?.id) this.lastCommittedParagraphId = committedSeg.id;
     this.pendingId = this.nextId();
     this.pending = null;
     this.pendingStart = null;
@@ -1404,6 +1523,8 @@ class SpeechSession {
       }
       this.liveCommittedOffset = this.liveRawTurnBuffer.length;
       this.liveModelCommittedOffset = this.liveModelTurnBuffer.length;
+      this.liveOutputCommittedOffset = this.liveOutputTransBuffer.length;
+      this.liveModelOutputCommittedOffset = this.liveModelTurnBuffer.length;
       this.liveInterimText = '';
       this.commitLiveSegment(commitText, start, end, false);
     }, delayMs);
@@ -1430,8 +1551,14 @@ class SpeechSession {
   }
 
   emitLiveInterim(nowTime) {
+    const isDirect = this.provider() === 'gemini-live-translate';
     const text = this.combinedLiveText();
+    const directTrans = isDirect ? this.currentLiveDirectTranslation() : undefined;
     if (!text) {
+      if (isDirect && directTrans) {
+        this.appendTrailingDirectTranslation(directTrans);
+        return;
+      }
       this.clearActiveLiveTail(this.pendingId);
       return;
     }
@@ -1441,11 +1568,26 @@ class SpeechSession {
       speaker: null,
       language: this.settings.source === 'auto' ? 'auto' : this.settings.source,
       target: this.settings.target,
-      submitToQueue: true,
+      submitToQueue: !isDirect,
+      ...(isDirect ? { liveTranslation: directTrans || '' } : {}),
     });
     if (!segment) return;
     this.pending = segment;
     this.scheduleLiveIdleFinalize();
+  }
+
+  appendTrailingDirectTranslation(directTrans) {
+    const trimmed = String(directTrans || '').trim();
+    if (!trimmed || !this.lastCommittedParagraphId) return;
+    const para = this.paragraphRecords.get(this.lastCommittedParagraphId);
+    if (!para || !para.clauses.length) return;
+    const lastClause = para.clauses[para.clauses.length - 1];
+    if (!lastClause) return;
+    const prev = lastClause.translation || '';
+    if (prev && prev.endsWith(trimmed)) return;
+    lastClause.translation = joinTextParts([prev, trimmed]);
+    lastClause.done = true;
+    this.emit(this.buildParagraphTranslationEvent(para));
   }
 
   finalizeLiveTurn(unconfirmed = false, endTime = this.offset + this.audioSecondsSent) {
@@ -1453,22 +1595,248 @@ class SpeechSession {
     clearTimeout(this.liveIdleTimer);
     this.pauseFlushTimer = null;
     this.liveIdleTimer = null;
+    const isDirect = this.provider() === 'gemini-live-translate';
     const text = this.combinedLiveText();
+    const directTrans = isDirect ? this.currentLiveDirectTranslation() : '';
     const start = this.pendingStart ?? this.pending?.start ?? endTime;
     const end = Math.max(start, endTime, this.pending?.end ?? 0);
+
+    if (text) {
+      this.commitLiveSegment(text, start, end, unconfirmed);
+    } else if (isDirect && directTrans) {
+      this.appendTrailingDirectTranslation(directTrans);
+    }
 
     this.liveRawTurnBuffer = '';
     this.liveCommittedOffset = 0;
     this.liveModelTurnBuffer = '';
     this.liveModelCommittedOffset = 0;
+    this.liveOutputTransBuffer = '';
+    this.liveOutputCommittedOffset = 0;
+    this.liveModelOutputCommittedOffset = 0;
     this.liveInterimText = '';
     this.liveIdleInterimPrefix = '';
     this.pending = null;
     this.pendingStart = null;
     this.lastInterimTranslatedText = '';
+  }
 
-    if (!text) return;
-    this.commitLiveSegment(text, start, end, unconfirmed);
+  async connectSoniox() {
+    const socket = new this.WebSocketImpl('wss://stt-rt.soniox.com/transcribe-websocket', {
+      handshakeTimeout: 15000,
+      maxPayload: 2 * 1024 * 1024,
+    });
+    this.socket = socket;
+
+    const terms = parseCustomVocabulary(this.settings.customVocabulary).slice(0, 100);
+    const sourceIso = toIso6391(this.settings.source);
+    const targetIso = toIso6391(this.settings.target) || 'en';
+    const config = {
+      api_key: this.keys.soniox,
+      model: 'stt-rt-v6',
+      audio_format: 'pcm_s16le',
+      sample_rate: this.sampleRate,
+      num_channels: 1,
+      enable_language_identification: true,
+      enable_speaker_diarization: true,
+      enable_endpoint_detection: true,
+      translation: { type: 'one_way', target_language: targetIso },
+      ...(sourceIso ? { language_hints: [sourceIso] } : {}),
+      ...(terms.length ? { context: { terms } } : {}),
+    };
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        socket.terminate();
+        reject(new Error('Soniox connection timed out.'));
+      }, 15000);
+      timer.unref?.();
+      socket.once('error', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('Could not connect to Soniox. Check your API key and network.'));
+      });
+      socket.once('open', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.send(JSON.stringify(config));
+        resolve();
+      });
+    });
+
+    if (this.closed || this.socket !== socket) {
+      socket.terminate();
+      return;
+    }
+
+    socket.on('message', data => {
+      if (this.closed || this.socket !== socket) return;
+      try {
+        this.consumeSoniox(JSON.parse(decodeWsMessage(data)));
+      } catch {
+        this.emit({ type: 'notice', message: 'A Soniox speech response could not be read.' });
+      }
+    });
+    socket.on('error', () => {
+      if (!this.stopping && !this.closed && !this.reconnecting && this.socket === socket) {
+        this.emit({ type: 'notice', message: 'Soniox connection failed. Check your API key and internet connection.' });
+      }
+    });
+    socket.on('close', () => {
+      if (this.socket !== socket) return;
+      clearTimeout(this.closeTimer);
+      clearTimeout(this.pauseFlushTimer);
+      if (this.paused && !this.stopping && !this.closed) {
+        this.flushSonioxTurn(false);
+        this.socket = null;
+        return;
+      }
+      if (!this.closed && !this.reconnecting) {
+        this.flushSonioxTurn(!this.stopping);
+        this.closed = true;
+        this.emit({
+          type: 'stopped',
+          unexpected: !this.stopping,
+          message: this.stopping ? '' : 'Soniox connection ended. Start listening again to reconnect.',
+        });
+      }
+    });
+  }
+
+  async reconnectSoniox() {
+    if (this.reconnecting || this.stopping || this.closed || this.paused || this.provider() !== 'soniox') return;
+    this.reconnecting = true;
+    const oldSocket = this.socket;
+    this.socket = null;
+    this.flushSonioxTurn(false);
+    this.offset = Math.max(this.offset, this.maxEndTime, this.offset + this.audioSecondsSent);
+    this.audioSecondsSent = 0;
+
+    if (oldSocket) {
+      oldSocket.removeAllListeners();
+      try {
+        if (oldSocket.readyState === WS_OPEN) {
+          oldSocket.send('');
+          oldSocket.close();
+        } else {
+          oldSocket.terminate();
+        }
+      } catch {
+        oldSocket.terminate?.();
+      }
+    }
+
+    try {
+      await this.connectSoniox();
+      this.reconnecting = false;
+    } catch (error) {
+      this.reconnecting = false;
+      if (!this.closed) {
+        this.closed = true;
+        this.emit({ type: 'stopped', unexpected: true, message: error.message });
+      }
+    }
+  }
+
+  consumeSoniox(message) {
+    if (message.error_code) {
+      this.emit({ type: 'notice', message: message.error_message || `Soniox error (${message.error_code}).` });
+      if (message.error_code === 401 || message.error_code === 403) this.stop();
+      return;
+    }
+    const tokens = Array.isArray(message.tokens) ? message.tokens : [];
+    let interimOrig = '';
+    let interimTrans = '';
+    let sawEnd = false;
+    let sawAny = false;
+
+    for (const tok of tokens) {
+      const txt = typeof tok?.text === 'string' ? tok.text : '';
+      if (!txt) continue;
+      if (txt === '<end>' || txt === '<fin>') {
+        sawEnd = true;
+        continue;
+      }
+      sawAny = true;
+      const isTrans = tok.translation_status === 'translation';
+      if (isTrans) {
+        if (tok.is_final) this.sonioxFinalTrans += txt;
+        else interimTrans += txt;
+      } else {
+        if (tok.speaker !== undefined && tok.speaker !== null) {
+          const parsedSpk = Number.parseInt(String(tok.speaker), 10);
+          if (Number.isInteger(parsedSpk)) this.sonioxSpeaker = parsedSpk >= 1 ? parsedSpk - 1 : parsedSpk;
+        }
+        if (tok.language) this.sonioxLanguage = String(tok.language);
+        if (Number.isFinite(tok.start_ms) && this.sonioxStartMs === null) this.sonioxStartMs = tok.start_ms;
+        if (Number.isFinite(tok.end_ms)) this.sonioxEndMs = tok.end_ms;
+        if (tok.is_final) this.sonioxFinalOrig += txt;
+        else interimOrig += txt;
+      }
+    }
+
+    this.sonioxInterimOrig = interimOrig;
+    this.sonioxInterimTrans = interimTrans;
+
+    const nowTime = this.offset + this.audioSecondsSent;
+    const displayOrig = (this.sonioxFinalOrig + this.sonioxInterimOrig).trim();
+    const displayTrans = (this.sonioxFinalTrans + this.sonioxInterimTrans).trim();
+
+    if (sawAny && displayOrig) {
+      const start = this.sonioxStartMs !== null ? this.offset + this.sonioxStartMs / 1000 : nowTime;
+      const end = this.sonioxEndMs !== null ? Math.max(start, this.offset + this.sonioxEndMs / 1000) : Math.max(start, nowTime);
+      this.emitInterimTail(this.pendingId, displayOrig, start, end, {
+        speaker: this.sonioxSpeaker,
+        language: this.sonioxLanguage || (this.settings.source === 'auto' ? 'auto' : this.settings.source),
+        target: this.settings.target,
+        submitToQueue: false,
+        liveTranslation: displayTrans,
+      });
+    }
+
+    if (sawEnd || message.finished === true) {
+      this.flushSonioxTurn(false);
+      if (this.stopping && this.socket?.readyState === WS_OPEN) {
+        clearTimeout(this.closeTimer);
+        this.socket.close();
+      }
+    }
+  }
+
+  flushSonioxTurn(unconfirmed = false) {
+    const orig = (this.sonioxFinalOrig + this.sonioxInterimOrig).trim();
+    const trans = (this.sonioxFinalTrans + this.sonioxInterimTrans).trim();
+    const speaker = this.sonioxSpeaker;
+    const language = this.sonioxLanguage || (this.settings.source === 'auto' ? 'auto' : this.settings.source);
+    const nowTime = this.offset + this.audioSecondsSent;
+    const start = this.sonioxStartMs !== null ? this.offset + this.sonioxStartMs / 1000 : nowTime;
+    const end = this.sonioxEndMs !== null ? Math.max(start, this.offset + this.sonioxEndMs / 1000) : Math.max(start, nowTime);
+
+    this.sonioxFinalOrig = '';
+    this.sonioxFinalTrans = '';
+    this.sonioxInterimOrig = '';
+    this.sonioxInterimTrans = '';
+    this.sonioxSpeaker = null;
+    this.sonioxLanguage = '';
+    this.sonioxStartMs = null;
+    this.sonioxEndMs = null;
+
+    if (!orig) return;
+    const clauseId = this.pendingId;
+    this.pendingId = this.nextId();
+    this.commitClause(orig, start, end, {
+      clauseId,
+      speaker,
+      language,
+      target: this.settings.target,
+      unconfirmed,
+      ...(trans ? { initialTranslation: trans, initialDone: true } : {}),
+    });
   }
 
   async connectDeepgram() {
@@ -1487,6 +1855,9 @@ class SpeechSession {
       utterance_end_ms: '1000',
       vad_events: 'true',
     });
+    for (const term of parseCustomVocabulary(this.settings.customVocabulary).slice(0, 50)) {
+      query.append('keyterm', term);
+    }
 
     const socket = new this.WebSocketImpl(`wss://api.deepgram.com/v1/listen?${query}`, {
       headers: { Authorization: `Token ${this.keys.deepgram}` },
@@ -1647,7 +2018,7 @@ class SpeechSession {
       : new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength);
     const chunk = new Uint8Array(src);
 
-    if (this.provider() === 'gemini-live') {
+    if (this.provider() === 'gemini-live' || this.provider() === 'gemini-live-translate') {
       if (this.reconnecting || (!this.liveReady && !this.stopping && !this.closed)) {
         this.livePendingAudio.push(chunk);
         this.livePendingAudioBytes += chunk.byteLength;
@@ -1658,6 +2029,18 @@ class SpeechSession {
         return;
       }
       this.sendLiveAudioBuffer(chunk);
+      return;
+    }
+
+    if (this.provider() === 'soniox') {
+      if (this.reconnecting || this.socket?.readyState !== WS_OPEN) return;
+      if (this.socket.bufferedAmount > 1024 * 1024) {
+        this.emit({ type: 'notice', message: 'Network is too slow to keep up with live audio. Listening has stopped; reconnect to continue.' });
+        this.stop();
+        return;
+      }
+      this.audioSecondsSent += (chunk.byteLength / 2) / this.sampleRate;
+      this.socket.send(chunk);
       return;
     }
 
@@ -1928,11 +2311,17 @@ class SpeechSession {
     this.flushPendingOrphan(true);
     this.sealActiveParagraph(true);
 
-    if (this.provider() === 'gemini-live') {
+    if (this.provider() === 'gemini-live' || this.provider() === 'gemini-live-translate') {
       if (this.socket?.readyState === WS_OPEN) {
         this.socket.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
       }
       this.pauseFlushTimer = setTimeout(() => this.finalizeLiveTurn(false), this.livePauseFallbackMs);
+      this.pauseFlushTimer.unref?.();
+    } else if (this.provider() === 'soniox') {
+      if (this.socket?.readyState === WS_OPEN) {
+        this.socket.send(JSON.stringify({ type: 'finalize' }));
+      }
+      this.pauseFlushTimer = setTimeout(() => this.flushSonioxTurn(false), this.livePauseFallbackMs);
       this.pauseFlushTimer.unref?.();
     } else if (this.provider() === 'deepgram') {
       if (this.socket?.readyState === WS_OPEN) {
@@ -1953,7 +2342,7 @@ class SpeechSession {
     this.pauseFlushTimer = null;
 
     try {
-      if (this.provider() === 'gemini-live') {
+      if (this.provider() === 'gemini-live' || this.provider() === 'gemini-live-translate') {
         if (this.liveNeedsReconnect && this.socket) {
           const stale = this.socket;
           this.socket = null;
@@ -1974,6 +2363,11 @@ class SpeechSession {
           this.audioSecondsSent = 0;
           await this.connectGeminiLive();
         }
+      } else if (this.provider() === 'soniox' && (!this.socket || this.socket.readyState !== WS_OPEN || this.liveNeedsReconnect)) {
+        this.liveNeedsReconnect = false;
+        this.offset = Math.max(this.offset, this.maxEndTime, this.offset + this.audioSecondsSent);
+        this.audioSecondsSent = 0;
+        await this.connectSoniox();
       } else if (this.provider() === 'deepgram' && (!this.socket || this.socket.readyState !== WS_OPEN)) {
         this.offset = Math.max(this.offset, this.maxEndTime);
         await this.connectDeepgram();
@@ -1998,6 +2392,13 @@ class SpeechSession {
     this.flushPendingOrphan(true);
     this.sealActiveParagraph(true);
     this.settings.target = target;
+    if (this.provider() === 'gemini-live-translate' && !this.stopping && !this.closed) {
+      if (this.paused) this.liveNeedsReconnect = true;
+      else if (this.socket) void this.reconnectGeminiLive();
+    } else if (this.provider() === 'soniox' && !this.stopping && !this.closed) {
+      if (this.paused) this.liveNeedsReconnect = true;
+      else if (this.socket) void this.reconnectSoniox();
+    }
   }
 
   async setSource(source) {
@@ -2005,7 +2406,7 @@ class SpeechSession {
     this.flushPendingOrphan(true);
     this.sealActiveParagraph(true);
     this.recentLiveCommitted = [];
-    if (this.provider() === 'gemini-live') {
+    if (this.provider() === 'gemini-live' || this.provider() === 'gemini-live-translate') {
       this.settings.source = source;
       if (!this.liveMinimalSetup && !this.stopping && !this.closed) {
         if (this.paused) {
@@ -2013,6 +2414,14 @@ class SpeechSession {
         } else if (this.socket) {
           await this.reconnectGeminiLive();
         }
+      }
+      return;
+    }
+    if (this.provider() === 'soniox') {
+      this.settings.source = source;
+      if (!this.stopping && !this.closed && this.socket) {
+        if (this.paused) this.liveNeedsReconnect = true;
+        else await this.reconnectSoniox();
       }
       return;
     }
@@ -2127,7 +2536,7 @@ class SpeechSession {
     this.flushPendingOrphan(true);
     this.sealActiveParagraph(true);
 
-    if (this.provider() === 'gemini-live') {
+    if (this.provider() === 'gemini-live' || this.provider() === 'gemini-live-translate') {
       if (this.socket?.readyState === WS_OPEN) {
         this.socket.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
         this.closeTimer = setTimeout(() => {
@@ -2138,6 +2547,26 @@ class SpeechSession {
         this.closeTimer.unref?.();
       } else {
         this.finalizeLiveTurn(false);
+        this.cancelPendingConnect(this.socket, 'Speech session stopped.');
+        this.socket?.terminate();
+        if (!this.closed) {
+          this.closed = true;
+          this.emit({ type: 'stopped', unexpected: false, message: '' });
+        }
+      }
+      return;
+    }
+
+    if (this.provider() === 'soniox') {
+      if (this.socket?.readyState === WS_OPEN) {
+        this.socket.send('');
+        this.closeTimer = setTimeout(() => {
+          this.flushSonioxTurn(false);
+          this.socket?.terminate();
+        }, 3000);
+        this.closeTimer.unref?.();
+      } else {
+        this.flushSonioxTurn(false);
         this.cancelPendingConnect(this.socket, 'Speech session stopped.');
         this.socket?.terminate();
         if (!this.closed) {

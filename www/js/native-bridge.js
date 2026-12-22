@@ -4,6 +4,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_POLISH_MODEL,
   GEMINI_LIVE_STT_MODEL,
+  GEMINI_LIVE_TRANSLATE_MODEL,
   translationModelForAttempt,
   normalizeSettings,
   exportTranscript,
@@ -24,6 +25,7 @@ const KEY_PAGES = {
   gemini: 'https://aistudio.google.com/apikey',
   groq: 'https://console.groq.com/keys',
   deepgram: 'https://console.deepgram.com/',
+  soniox: 'https://console.soniox.com/',
 };
 
 class BridgeEmitter {
@@ -311,7 +313,7 @@ export function createPolyglotBridge(options = {}) {
   const WebSocketImpl = options.WebSocketImpl || createBridgeWebSocketClass(nativePlugin);
 
   let settings = normalizeSettings();
-  let keys = { gemini: '', deepgram: '', groq: '' };
+  let keys = { gemini: '', deepgram: '', groq: '', soniox: '' };
   let storageWarning = '';
   let speech = null;
   let pinned = false;
@@ -350,6 +352,7 @@ export function createPolyglotBridge(options = {}) {
       ...job,
       source: settings.source,
       refineContext: false,
+      customVocabulary: settings.customVocabulary,
       model: translationModelForAttempt(settings.model, job.attempt || 0),
       timeoutMs: (job.attempt || 0) === 0 ? 6000 : 8000,
       key: keys.gemini,
@@ -374,6 +377,7 @@ export function createPolyglotBridge(options = {}) {
     hasGemini: Boolean(keys.gemini),
     hasDeepgram: Boolean(keys.deepgram),
     hasGroq: Boolean(keys.groq),
+    hasSoniox: Boolean(keys.soniox),
     encryptionAvailable: keyStore.isEncryptionAvailable(),
     storageWarning,
     languages: LANGUAGES,
@@ -381,6 +385,10 @@ export function createPolyglotBridge(options = {}) {
   });
 
   const validateRequiredKeys = () => {
+    if (settings.sttProvider === 'soniox') {
+      if (!keys.soniox) throw new Error('Add your Soniox API key in Connection settings, or switch STT to Gemini Live.');
+      return;
+    }
     if (!keys.gemini) throw new Error('Add your Gemini API key in Connection settings first.');
     if (settings.sttProvider === 'groq' && !keys.groq) {
       throw new Error('Add your Groq API key in Connection settings, or switch STT to Gemini Audio.');
@@ -433,6 +441,7 @@ export function createPolyglotBridge(options = {}) {
             gemini: typeof loaded?.gemini === 'string' ? loaded.gemini : '',
             deepgram: typeof loaded?.deepgram === 'string' ? loaded.deepgram : '',
             groq: typeof loaded?.groq === 'string' ? loaded.groq : '',
+            soniox: typeof loaded?.soniox === 'string' ? loaded.soniox : '',
           };
         } catch {
           storageWarning = 'Saved API keys could not be unlocked. Please enter your keys again.';
@@ -484,7 +493,7 @@ export function createPolyglotBridge(options = {}) {
       }
 
       const nextKeys = { ...keys };
-      for (const name of ['gemini', 'deepgram', 'groq']) {
+      for (const name of ['gemini', 'deepgram', 'groq', 'soniox']) {
         if (typeof input[name] === 'string' && input[name].trim()) {
           if (input[name].length > 2048 || /[\r\n]/.test(input[name])) {
             throw new Error('The API key contains invalid characters.');
@@ -525,7 +534,7 @@ export function createPolyglotBridge(options = {}) {
       retryQueue?.dispose();
       retryQueue = makeRetryQueue();
       await keyStore.forgetKeys();
-      keys = { gemini: '', deepgram: '', groq: '' };
+      keys = { gemini: '', deepgram: '', groq: '', soniox: '' };
       settings.remember = false;
       persistNonSecretSettings();
       return publicSettings();
@@ -546,7 +555,47 @@ export function createPolyglotBridge(options = {}) {
         deepgram: (typeof candidateSettings?.deepgram === 'string' && candidateSettings.deepgram.trim())
           ? candidateSettings.deepgram.trim()
           : keys.deepgram,
+        soniox: (typeof candidateSettings?.soniox === 'string' && candidateSettings.soniox.trim())
+          ? candidateSettings.soniox.trim()
+          : keys.soniox,
       };
+
+      if (testSettings.sttProvider === 'soniox') {
+        if (!testKeys.soniox) throw new Error('Save your Soniox API key first.');
+        await new Promise((resolve, reject) => {
+          const socket = new WebSocketImpl('wss://stt-rt.soniox.com/transcribe-websocket', { handshakeTimeout: 12000 });
+          const timer = setTimeout(() => { socket.terminate(); reject(new Error('Soniox connection timed out.')); }, 13000);
+          timer.unref?.();
+          socket.on('error', () => { clearTimeout(timer); reject(new Error('Soniox connection failed. Check your network.')); });
+          socket.on('open', () => {
+            socket.send(JSON.stringify({
+              api_key: testKeys.soniox,
+              model: 'stt-rt-v6',
+              audio_format: 'pcm_s16le',
+              sample_rate: 16000,
+              num_channels: 1,
+            }));
+            socket.send('');
+          });
+          socket.on('message', data => {
+            try {
+              const text = typeof data === 'string' ? data : ArrayBuffer.isView(data) ? new TextDecoder().decode(data) : String(data);
+              const msg = JSON.parse(text);
+              if (msg.error_code) {
+                clearTimeout(timer);
+                socket.terminate();
+                reject(new Error(msg.error_message || `Soniox error (${msg.error_code}).`));
+              } else {
+                clearTimeout(timer);
+                socket.close();
+                resolve();
+              }
+            } catch { /* ignore */ }
+          });
+          socket.on('close', () => { clearTimeout(timer); resolve(); });
+        });
+        return 'Soniox real-time STT + translation connection is working.';
+      }
 
       if (!testKeys.gemini) throw new Error('Save your Gemini API key first.');
       if (testSettings.sttProvider === 'groq' && !testKeys.groq) throw new Error('Save your Groq API key first.');
@@ -632,6 +681,53 @@ export function createPolyglotBridge(options = {}) {
           socket.once('open', onOpen);
         });
         return 'Gemini + Deepgram connections are working.';
+      }
+
+      if (testSettings.sttProvider === 'gemini-live-translate') {
+        const liveOk = await new Promise((resolve, reject) => {
+          const socket = new WebSocketImpl(
+            'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+            {
+              headers: { 'x-goog-api-key': testKeys.gemini },
+              handshakeTimeout: 10000,
+            },
+          );
+          const timer = setTimeout(() => { socket.terminate(); resolve(false); }, 10000);
+          timer.unref?.();
+          socket.on('error', () => { clearTimeout(timer); resolve(false); });
+          socket.on('unexpected-response', (_req, res) => {
+            res?.resume?.();
+            clearTimeout(timer);
+            socket.terminate();
+            if (res?.statusCode === 401 || res?.statusCode === 403) reject(new Error(`Gemini rejected the API key (HTTP ${res.statusCode}).`));
+            else resolve(false);
+          });
+          socket.on('open', () => {
+            socket.send(JSON.stringify({
+              setup: {
+                model: `models/${GEMINI_LIVE_TRANSLATE_MODEL}`,
+                generationConfig: {
+                  responseModalities: ['AUDIO'],
+                  translationConfig: { targetLanguageCode: testSettings.target || 'en' },
+                },
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+              },
+            }));
+          });
+          socket.on('message', data => {
+            try {
+              const text = typeof data === 'string' ? data : ArrayBuffer.isView(data) ? new TextDecoder().decode(data) : String(data);
+              const msg = JSON.parse(text);
+              if (msg.setupComplete !== undefined) { clearTimeout(timer); socket.close(); resolve(true); }
+              else if (msg.error) { clearTimeout(timer); socket.terminate(); resolve(false); }
+            } catch { /* ignore */ }
+          });
+          socket.on('close', () => { clearTimeout(timer); resolve(false); });
+        });
+        return liveOk
+          ? 'Gemini Live Translate (single-hop) is working.'
+          : 'Gemini translation is working (Gemini Live Translate unavailable on this key).';
       }
 
       if (testSettings.sttProvider === 'gemini-live') {
@@ -925,6 +1021,7 @@ export function createPolyglotBridge(options = {}) {
           segments: record.segments,
           source: record.source,
           target: record.target,
+          customVocabulary: settings.customVocabulary,
           model: settings.polishModel || settings.model || DEFAULT_POLISH_MODEL,
           fallbackModels: [...new Set([settings.polishModel, settings.model, DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'].filter(Boolean))],
           key: keys.gemini,

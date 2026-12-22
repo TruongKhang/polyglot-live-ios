@@ -50,6 +50,13 @@ const STT_META = {
     footer: 'Powered by Gemini Live + Gemini',
     hint: 'Streams live audio over WebSocket (gemini-transcribe-live-1) using your same Gemini API key so words appear while you speak.',
   },
+  'gemini-live-translate': {
+    title: 'Gemini Live Translate',
+    detail: 'Single-hop · direct speech translation',
+    short: 'Gemini Live Translate',
+    footer: 'Powered by Gemini Live Translate',
+    hint: 'Single-hop WebSocket audio-to-translation (gemini-4-live-translate). Skips the separate translation call for lower latency.',
+  },
   gemini: {
     title: 'Gemini Audio STT',
     detail: 'Free tier · pause-based single call',
@@ -70,6 +77,13 @@ const STT_META = {
     short: 'Gemini + Deepgram',
     footer: 'Powered by Gemini + Deepgram',
     hint: 'Sub-second WebSocket streaming with speaker labels. Note: select Korean explicitly instead of Auto-detect for Korean speech.',
+  },
+  soniox: {
+    title: 'Soniox Real-Time',
+    detail: 'Unified STT + translation · paid API',
+    short: 'Soniox',
+    footer: 'Powered by Soniox Real-Time (stt-rt-v6)',
+    hint: 'Unified streaming STT + translation over one WebSocket with native mid-sentence code-switching and diarization.',
   },
 };
 
@@ -109,6 +123,7 @@ const displayLanguage = code => {
 };
 
 function isConfigured() {
+  if (config?.sttProvider === 'soniox') return Boolean(config.hasSoniox);
   if (!config?.hasGemini) return false;
   if (config.sttProvider === 'groq') return config.hasGroq;
   if (config.sttProvider === 'deepgram') return config.hasDeepgram;
@@ -1097,6 +1112,7 @@ function syncSttProviderUI() {
   const provider = $('stt-provider').value;
   $('groq-key-wrap').hidden = provider !== 'groq';
   $('deepgram-key-wrap').hidden = provider !== 'deepgram';
+  if ($('soniox-key-wrap')) $('soniox-key-wrap').hidden = provider !== 'soniox';
   $('stt-provider-hint').textContent = (STT_META[provider] || STT_META['gemini-live']).hint;
 }
 
@@ -1104,6 +1120,7 @@ function clearSecretInputs() {
   $('gemini-key').value = '';
   $('groq-key').value = '';
   $('deepgram-key').value = '';
+  if ($('soniox-key')) $('soniox-key').value = '';
 }
 
 function openSettings() {
@@ -1112,15 +1129,18 @@ function openSettings() {
   $('gemini-key').placeholder = config.hasGemini ? 'Key saved · leave blank to keep' : 'AIza…';
   $('groq-key').placeholder = config.hasGroq ? 'Key saved · leave blank to keep' : 'gsk_…';
   $('deepgram-key').placeholder = config.hasDeepgram ? 'Key saved · leave blank to keep' : 'Your Deepgram API key';
+  if ($('soniox-key')) $('soniox-key').placeholder = config.hasSoniox ? 'Key saved · leave blank to keep' : 'Your Soniox API key';
   $('stt-provider').value = config.sttProvider;
   $('gemini-model').value = config.model;
   $('gemini-polish-model').value = config.polishModel ?? '';
   $('caption-speed').value = String(config.liveInterval ?? 1500);
   $('noise-mode').value = config.noiseMode || 'voice-focus';
+  if ($('custom-vocabulary')) $('custom-vocabulary').value = config.customVocabulary || '';
   $('refine-context').checked = config.refineContext !== false;
-  $('remember-keys').checked = config.encryptionAvailable ? config.remember : false;
+  const hasAnyKey = config.hasGemini || config.hasGroq || config.hasDeepgram || config.hasSoniox;
+  $('remember-keys').checked = config.encryptionAvailable ? (hasAnyKey ? config.remember : true) : false;
   $('remember-keys').disabled = !config.encryptionAvailable;
-  $('forget-button').disabled = !config.hasGemini && !config.hasGroq && !config.hasDeepgram;
+  $('forget-button').disabled = !hasAnyKey;
   $('settings-status').textContent = config.storageWarning || (!config.encryptionAvailable ? 'On-device encryption is unavailable. Keys can be used for this session only.' : '');
   $('settings-status').classList.remove('error');
   syncSttProviderUI();
@@ -1143,16 +1163,19 @@ async function saveSettings() {
     polishModel: $('gemini-polish-model').value.trim(),
     liveInterval: Number($('caption-speed').value),
     noiseMode: $('noise-mode').value || 'voice-focus',
+    customVocabulary: $('custom-vocabulary')?.value || '',
     refineContext: $('refine-context').checked,
     remember: $('remember-keys').checked,
     gemini: $('gemini-key').value,
     groq: $('groq-key').value,
     deepgram: $('deepgram-key').value,
+    soniox: $('soniox-key')?.value || '',
   });
   clearSecretInputs();
   $('gemini-key').placeholder = config.hasGemini ? 'Key saved · leave blank to keep' : 'AIza…';
   $('groq-key').placeholder = config.hasGroq ? 'Key saved · leave blank to keep' : 'gsk_…';
   $('deepgram-key').placeholder = config.hasDeepgram ? 'Key saved · leave blank to keep' : 'Your Deepgram API key';
+  if ($('soniox-key')) $('soniox-key').placeholder = config.hasSoniox ? 'Key saved · leave blank to keep' : 'Your Soniox API key';
   refreshConfig();
 }
 
@@ -1272,6 +1295,7 @@ $('settings-dialog').addEventListener('close', () => {
   }
 });
 $('connection-button').addEventListener('click', () => { void openSettingsFromToolbar(); });
+$('connection-badge')?.addEventListener('click', () => { void openSettingsFromToolbar(); });
 
 $('microphone').addEventListener('change', async () => {
   setSidebarOpen(false);

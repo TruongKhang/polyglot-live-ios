@@ -9,6 +9,9 @@ import {
   DEFAULT_POLISH_MODEL,
   TRANSLATION_FALLBACK_MODELS,
   GEMINI_LIVE_STT_MODEL,
+  GEMINI_LIVE_TRANSLATE_MODEL,
+  parseCustomVocabulary,
+  computeStablePrefix,
   ModelHealthTracker,
   translationModelForAttempt,
   toBcp47,
@@ -80,15 +83,17 @@ test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization',
   assert.equal(normalizeLanguageTag('zh-TW'), 'zh-TW');
   assert.equal(normalizeLanguageTag('', 'auto'), 'auto');
 
-  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini', 'groq', 'deepgram']);
+  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini-live-translate', 'gemini', 'groq', 'deepgram', 'soniox']);
 
   assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
-    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', remember: true, refineContext: true,
+    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true,
   });
-  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', remember: false, refineContext: false });
+  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false });
   assert.deepEqual(valid, {
-    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', remember: false, refineContext: false,
+    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false,
   });
+  assert.equal(normalizeSettings({ sttProvider: 'gemini-live-translate' }).sttProvider, 'gemini-live-translate');
+  assert.equal(normalizeSettings({ sttProvider: 'soniox' }).sttProvider, 'soniox');
   assert.equal(normalizeSettings({ polishModel: 'gemini-4-hydrogen' }).polishModel, 'gemini-4-hydrogen');
   assert.equal(normalizeSettings({ polishModel: 'bad-model' }).polishModel, DEFAULT_POLISH_MODEL);
   assert.equal(normalizeSettings({ liveInterval: 1500 }).liveInterval, 1500);
@@ -716,8 +721,8 @@ test('Gemini Live SpeechSession streams interim & final transcripts, flushes on 
   assert.deepEqual(setup.inputAudioTranscription.languageCodes, ['ko-KR']);
   assert.equal(setup.inputAudioTranscription.mode, 'VERBATIM');
   assert.equal(setup.realtimeInputConfig.activityHandling, 'NO_INTERRUPTION');
-  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_MEDIUM');
-  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_MEDIUM');
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
   assert.equal(setup.realtimeInputConfig.automaticActivityDetection.prefixPaddingMs, 300);
   assert.equal(setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 650);
   assert.equal(
@@ -1892,5 +1897,74 @@ test('long-conversation resilience suppresses interim/polish on 429, gates tiny 
     assert.ok(speech.polishSuppressedUntil > Date.now());
   } finally {
     speech.dispose();
+  }
+});
+
+test('parseCustomVocabulary, valid Live enums, LocalAgreement-2, gemini-live-translate, and soniox streaming', async () => {
+  assert.deepEqual(parseCustomVocabulary('  Kubernetes, 번호판\nkubernetes; Polyglot Live,  '), ['Kubernetes', '번호판', 'Polyglot Live']);
+
+  const live = new SpeechSession({ source: 'ko', target: 'en', noiseMode: 'voice-focus', customVocabulary: '번호판' }, { gemini: 'gem-key' }, () => {});
+  const setup = live.buildGeminiLiveSetup(false);
+  assert.deepEqual(setup.setup.inputAudioTranscription.customVocabulary, ['번호판']);
+  assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
+  assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
+  live.dispose();
+
+  assert.equal(computeStablePrefix('I went to the park yesterday', 'I went to the park today', 2), 'I went to');
+  assert.equal(computeStablePrefix('今日は晴れです', '今日は晴れでした', 2), '今日は晴');
+
+  const events = [];
+  const sockets = [];
+  class MockTranslateSocket extends EventEmitter {
+    constructor() { super(); this.readyState = 1; this.bufferedAmount = 0; this.sent = []; sockets.push(this); queueMicrotask(() => this.emit('open')); }
+    send(payload) {
+      this.sent.push(payload);
+      if (this.sent.length === 1 && typeof payload === 'string' && payload.includes('setup')) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; }
+  }
+  const lt = new SpeechSession({ sttProvider: 'gemini-live-translate', source: 'ko', target: 'en', customVocabulary: '번호판' }, { gemini: 'gem-key' }, e => events.push(e), { WebSocketImpl: MockTranslateSocket });
+  try {
+    await lt.start(16000, 0);
+    assert.equal(JSON.parse(sockets[0].sent[0]).setup.model, `models/${GEMINI_LIVE_TRANSLATE_MODEL}`);
+    lt.consumeGeminiLive({ serverContent: { inputTranscription: { text: '안녕하세요.' }, outputTranscription: { text: 'Hello there, ' } } });
+    lt.finalizeLiveTurn(false, 2);
+    lt.consumeGeminiLive({ serverContent: { outputTranscription: { text: 'Hello there, welcome!' }, turnComplete: true } });
+    assert.ok(events.filter(e => e.type === 'segment').every(s => !/Hello there/i.test(s.segment.text)));
+    assert.equal(events.filter(e => e.type === 'translation').at(-1).done, true);
+    lt.setTarget('vi');
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(sockets.length, 2);
+  } finally {
+    lt.dispose();
+  }
+
+  const sxEvents = [];
+  const sxSockets = [];
+  class MockSoniox extends EventEmitter {
+    constructor() { super(); this.readyState = 1; this.bufferedAmount = 0; this.sent = []; sxSockets.push(this); queueMicrotask(() => this.emit('open')); }
+    send(payload) { this.sent.push(payload); }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; }
+  }
+  const sx = new SpeechSession({ sttProvider: 'soniox', source: 'ko', target: 'en', customVocabulary: 'Kubernetes' }, { soniox: 'sx-key' }, e => sxEvents.push(e), { WebSocketImpl: MockSoniox, fetchImpl: async () => { throw new Error('Should not call REST'); } });
+  try {
+    await sx.start(16000, 0);
+    assert.equal(JSON.parse(sxSockets[0].sent[0]).model, 'stt-rt-v6');
+    sx.consumeSoniox({
+      tokens: [
+        { text: '안녕', is_final: true, translation_status: 'original', speaker: '1', language: 'ko', start_ms: 0, end_ms: 400 },
+        { text: 'Hello', is_final: true, translation_status: 'translation' },
+        { text: '<end>', is_final: true },
+      ],
+    });
+    assert.equal(sxEvents.filter(e => e.type === 'segment').at(-1).segment.text, '안녕');
+    assert.equal(sxEvents.filter(e => e.type === 'translation').at(-1).text, 'Hello');
+    assert.equal(sxEvents.filter(e => e.type === 'translation').at(-1).done, true);
+  } finally {
+    sx.dispose();
   }
 });

@@ -14,7 +14,7 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
 function emptyKeys() {
-  return { gemini: '', deepgram: '', groq: '' };
+  return { gemini: '', deepgram: '', groq: '', soniox: '' };
 }
 
 function sanitizeKeyValue(value) {
@@ -30,6 +30,7 @@ function sanitizeKeys(input = {}) {
     gemini: sanitizeKeyValue(input?.gemini),
     deepgram: sanitizeKeyValue(input?.deepgram),
     groq: sanitizeKeyValue(input?.groq),
+    soniox: sanitizeKeyValue(input?.soniox),
   };
 }
 

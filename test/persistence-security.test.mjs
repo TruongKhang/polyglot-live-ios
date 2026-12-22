@@ -217,6 +217,7 @@ test('EncryptedKeyStore encrypts with non-extractable WebCrypto AES-GCM key, lea
     gemini: 'AIzaSyTestSecretGeminiKey_1234567890',
     deepgram: 'dg_secret_token_abcdef_987654',
     groq: 'gsk_secret_groq_key_zyxwvut',
+    soniox: '',
   };
 
   const store = new EncryptedKeyStore({ storage: kv, crypto: webcrypto });
@@ -262,7 +263,7 @@ test('EncryptedKeyStore encrypts with non-extractable WebCrypto AES-GCM key, lea
   const forgot = await reloaded.forgetKeys();
   assert.equal(forgot.remembered, false);
   assert.equal(forgot.hasGemini, false);
-  assert.deepEqual(reloaded.getMemoryKeys(), { gemini: '', deepgram: '', groq: '' });
+  assert.deepEqual(reloaded.getMemoryKeys(), { gemini: '', deepgram: '', groq: '', soniox: '' });
   assert.equal(kv.map.size, 0);
   assert.equal(await kv.getCryptoKey(), null);
 
@@ -294,7 +295,7 @@ test('EncryptedKeyStore delegates to native iOS Keychain plugin when available',
 
   const kv = createKvStorageMock();
   const store = new EncryptedKeyStore({ nativePlugin, storage: kv, crypto: webcrypto });
-  const secrets = { gemini: 'gem-native-1', deepgram: 'dg-native-2', groq: 'groq-native-3' };
+  const secrets = { gemini: 'gem-native-1', deepgram: 'dg-native-2', groq: 'groq-native-3', soniox: '' };
 
   await store.saveKeys(secrets, { remember: true });
   assert.equal(kv.map.size, 0, 'native Keychain mode should not write WebCrypto storage records');
@@ -310,5 +311,5 @@ test('EncryptedKeyStore delegates to native iOS Keychain plugin when available',
   await fresh.saveKeys(secrets, { remember: true });
   await fresh.forgetKeys();
   assert.equal(keychain.size, 0);
-  assert.deepEqual(fresh.getMemoryKeys(), { gemini: '', deepgram: '', groq: '' });
+  assert.deepEqual(fresh.getMemoryKeys(), { gemini: '', deepgram: '', groq: '', soniox: '' });
 });
