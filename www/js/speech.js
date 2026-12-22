@@ -236,6 +236,10 @@ class SpeechSession {
     this.stopping = false;
     this.paused = false;
     this.reconnecting = false;
+    this.liveReconnectQueued = false;
+    this.liveReconnectPromise = null;
+    this.sonioxReconnectQueued = false;
+    this.sonioxReconnectPromise = null;
     this.offset = 0;
     this.maxEndTime = 0;
     this.sampleRate = this.defaultSampleRate;
@@ -1271,56 +1275,68 @@ class SpeechSession {
     });
   }
 
-  async reconnectGeminiLive() {
-    if (this.reconnecting || this.stopping || this.closed || this.paused || (this.provider() !== 'gemini-live' && this.provider() !== 'gemini-live-translate')) return;
+  reconnectGeminiLive() {
+    if (this.stopping || this.closed || this.paused || (this.provider() !== 'gemini-live' && this.provider() !== 'gemini-live-translate')) {
+      return Promise.resolve();
+    }
+    if (this.reconnecting) {
+      this.liveReconnectQueued = true;
+      return this.liveReconnectPromise || Promise.resolve();
+    }
     this.reconnecting = true;
-    const oldSocket = this.socket;
-    this.socket = null;
-    this.liveReady = false;
-    this.finalizeLiveTurn(false);
-    this.offset = Math.max(this.offset, this.maxEndTime, this.offset + this.audioSecondsSent);
-    this.audioSecondsSent = 0;
-
-    if (oldSocket) {
-      this.cancelPendingConnect(oldSocket, 'Gemini Live connection superseded.');
-      oldSocket.removeAllListeners();
+    const run = (async () => {
       try {
-        if (oldSocket.readyState === WS_OPEN) {
-          oldSocket.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
-          oldSocket.close();
-        } else {
-          oldSocket.terminate();
+        do {
+          this.liveReconnectQueued = false;
+          const oldSocket = this.socket;
+          this.socket = null;
+          this.liveReady = false;
+          this.finalizeLiveTurn(false);
+          this.offset = Math.max(this.offset, this.maxEndTime, this.offset + this.audioSecondsSent);
+          this.audioSecondsSent = 0;
+
+          if (oldSocket) {
+            this.cancelPendingConnect(oldSocket, 'Gemini Live connection superseded.');
+            oldSocket.removeAllListeners();
+            try {
+              if (oldSocket.readyState === WS_OPEN) {
+                oldSocket.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+                oldSocket.close();
+              } else {
+                oldSocket.terminate();
+              }
+            } catch {
+              oldSocket.terminate?.();
+            }
+          }
+
+          if (this.closed || this.stopping || this.paused) break;
+
+          await this.connectGeminiLive();
+          if (!this.closed && !this.stopping && !this.paused && !this.liveReconnectQueued) {
+            this.flushPendingLiveAudio();
+          }
+        } while (this.liveReconnectQueued && !this.closed && !this.stopping && !this.paused);
+      } catch (error) {
+        if (this.closed || this.stopping) {
+          if (!this.closed) {
+            this.closed = true;
+            this.emit({ type: 'stopped', unexpected: false, message: '' });
+          }
+          return;
         }
-      } catch {
-        oldSocket.terminate?.();
-      }
-    }
-
-    if (this.closed || this.stopping) {
-      this.reconnecting = false;
-      return;
-    }
-
-    try {
-      await this.connectGeminiLive();
-      this.reconnecting = false;
-      if (!this.closed && !this.stopping) {
-        this.flushPendingLiveAudio();
-      }
-    } catch (error) {
-      this.reconnecting = false;
-      if (this.closed || this.stopping) {
         if (!this.closed) {
           this.closed = true;
-          this.emit({ type: 'stopped', unexpected: false, message: '' });
+          this.emit({ type: 'stopped', unexpected: true, message: error.message });
         }
-        return;
+      } finally {
+        this.reconnecting = false;
+        this.liveReconnectQueued = false;
+        this.liveReconnectPromise = null;
       }
-      if (!this.closed) {
-        this.closed = true;
-        this.emit({ type: 'stopped', unexpected: true, message: error.message });
-      }
-    }
+    })();
+    this.liveReconnectPromise = run;
+    return run;
   }
 
   consumeGeminiLive(message) {
@@ -1720,39 +1736,56 @@ class SpeechSession {
     });
   }
 
-  async reconnectSoniox() {
-    if (this.reconnecting || this.stopping || this.closed || this.paused || this.provider() !== 'soniox') return;
+  reconnectSoniox() {
+    if (this.stopping || this.closed || this.paused || this.provider() !== 'soniox') {
+      return Promise.resolve();
+    }
+    if (this.reconnecting) {
+      this.sonioxReconnectQueued = true;
+      return this.sonioxReconnectPromise || Promise.resolve();
+    }
     this.reconnecting = true;
-    const oldSocket = this.socket;
-    this.socket = null;
-    this.flushSonioxTurn(false);
-    this.offset = Math.max(this.offset, this.maxEndTime, this.offset + this.audioSecondsSent);
-    this.audioSecondsSent = 0;
-
-    if (oldSocket) {
-      oldSocket.removeAllListeners();
+    const run = (async () => {
       try {
-        if (oldSocket.readyState === WS_OPEN) {
-          oldSocket.send('');
-          oldSocket.close();
-        } else {
-          oldSocket.terminate();
-        }
-      } catch {
-        oldSocket.terminate?.();
-      }
-    }
+        do {
+          this.sonioxReconnectQueued = false;
+          const oldSocket = this.socket;
+          this.socket = null;
+          this.flushSonioxTurn(false);
+          this.offset = Math.max(this.offset, this.maxEndTime, this.offset + this.audioSecondsSent);
+          this.audioSecondsSent = 0;
 
-    try {
-      await this.connectSoniox();
-      this.reconnecting = false;
-    } catch (error) {
-      this.reconnecting = false;
-      if (!this.closed) {
-        this.closed = true;
-        this.emit({ type: 'stopped', unexpected: true, message: error.message });
+          if (oldSocket) {
+            oldSocket.removeAllListeners();
+            try {
+              if (oldSocket.readyState === WS_OPEN) {
+                oldSocket.send('');
+                oldSocket.close();
+              } else {
+                oldSocket.terminate();
+              }
+            } catch {
+              oldSocket.terminate?.();
+            }
+          }
+
+          if (this.closed || this.stopping || this.paused) break;
+
+          await this.connectSoniox();
+        } while (this.sonioxReconnectQueued && !this.closed && !this.stopping && !this.paused);
+      } catch (error) {
+        if (!this.closed) {
+          this.closed = true;
+          this.emit({ type: 'stopped', unexpected: true, message: error.message });
+        }
+      } finally {
+        this.reconnecting = false;
+        this.sonioxReconnectQueued = false;
+        this.sonioxReconnectPromise = null;
       }
-    }
+    })();
+    this.sonioxReconnectPromise = run;
+    return run;
   }
 
   consumeSoniox(message) {
@@ -2399,17 +2432,17 @@ class SpeechSession {
     this.emit({ type: 'resumed' });
   }
 
-  setTarget(target) {
+  async setTarget(target) {
     if (this.settings.target === target) return;
     this.flushPendingOrphan(true);
     this.sealActiveParagraph(true);
     this.settings.target = target;
     if (this.provider() === 'gemini-live-translate' && !this.stopping && !this.closed) {
       if (this.paused) this.liveNeedsReconnect = true;
-      else if (this.socket) void this.reconnectGeminiLive();
+      else if (this.socket || this.reconnecting) await this.reconnectGeminiLive();
     } else if (this.provider() === 'soniox' && !this.stopping && !this.closed) {
       if (this.paused) this.liveNeedsReconnect = true;
-      else if (this.socket) void this.reconnectSoniox();
+      else if (this.socket || this.reconnecting) await this.reconnectSoniox();
     }
   }
 
@@ -2423,7 +2456,7 @@ class SpeechSession {
       if (!this.liveMinimalSetup && !this.stopping && !this.closed) {
         if (this.paused) {
           this.liveNeedsReconnect = true;
-        } else if (this.socket) {
+        } else if (this.socket || this.reconnecting) {
           await this.reconnectGeminiLive();
         }
       }
@@ -2431,7 +2464,7 @@ class SpeechSession {
     }
     if (this.provider() === 'soniox') {
       this.settings.source = source;
-      if (!this.stopping && !this.closed && this.socket) {
+      if (!this.stopping && !this.closed && (this.socket || this.reconnecting)) {
         if (this.paused) this.liveNeedsReconnect = true;
         else await this.reconnectSoniox();
       }
@@ -2504,7 +2537,7 @@ class SpeechSession {
     this.settings.source = nextSource;
     this.settings.target = nextTarget;
     if (this.provider() === 'gemini-live-translate' || this.provider() === 'gemini-live') {
-      if (!this.stopping && !this.closed && this.socket) {
+      if (!this.stopping && !this.closed && (this.socket || this.reconnecting)) {
         const needReconnect = this.provider() === 'gemini-live-translate'
           ? (sourceChanged || targetChanged)
           : (sourceChanged && !this.liveMinimalSetup);
@@ -2516,7 +2549,7 @@ class SpeechSession {
       return;
     }
     if (this.provider() === 'soniox') {
-      if (!this.stopping && !this.closed && this.socket) {
+      if (!this.stopping && !this.closed && (this.socket || this.reconnecting)) {
         if (this.paused) this.liveNeedsReconnect = true;
         else await this.reconnectSoniox();
       }
@@ -2656,6 +2689,8 @@ class SpeechSession {
 
   dispose() {
     this.closed = true;
+    this.liveReconnectQueued = false;
+    this.sonioxReconnectQueued = false;
     clearInterval(this.keepAlive);
     clearTimeout(this.closeTimer);
     clearTimeout(this.pauseFlushTimer);

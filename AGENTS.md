@@ -31,13 +31,13 @@ Workspace instructions for Antigravity and coding agents working in this reposit
   ```bash
   npm run check
   ```
-- Run automated tests (66 tests across unit, workflow, packaging, and viewport suites):
+- Run automated tests (77 tests across unit, workflow, packaging, and viewport suites):
   ```bash
   npm test
   ```
 
 ## Security Rules
-- **Never** commit, log, print, or persist plaintext API keys (Gemini, Groq, Deepgram).
+- **Never** commit, log, print, or persist plaintext API keys (Gemini, Groq, Deepgram, Soniox).
 - Keep encrypted on-device key storage intact:
   - Native iOS: iOS Keychain via `PolyglotNativePlugin.swift` (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
   - Web/PWA: Non-extractable WebCrypto AES-GCM-256 key in IndexedDB (`www/js/security.js`).

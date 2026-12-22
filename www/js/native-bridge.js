@@ -873,8 +873,8 @@ export function createPolyglotBridge(options = {}) {
       await ensureInitialized();
       if (!Object.hasOwn(LANGUAGES, target)) throw new Error('Invalid target language.');
       settings.target = target;
-      speech?.setTarget(target);
       persistNonSecretSettings();
+      await speech?.setTarget(target);
       return true;
     },
 

@@ -12,34 +12,45 @@ This document transfers full context from the Windows planning/implementation se
 
 ## 2. Implemented Feature Parity
 
-### Speech-to-Text (4 Providers)
-- `gemini-live` — `gemini-transcribe-live-1` over `BidiGenerateContent` WebSocket with minimal setup retry and automatic fallback to `gemini` Audio VAD.
+### Speech-to-Text (6 Providers, Best Default Out of the Box)
+- **`gemini-live-translate` (default)** — Single-hop direct speech-to-translation over `BidiGenerateContent` WebSocket (`gemini-4-live-translate`), skipping separate translation REST calls for the lowest latency, with automatic cascading fallback **`gemini-live-translate` → `gemini-live` → `gemini`**.
+- `gemini-live` — `gemini-transcribe-live-1` over `BidiGenerateContent` WebSocket with valid VAD sensitivity enums, minimal setup retry, and automatic fallback to `gemini` Audio VAD.
 - `gemini` — Single-pass Gemini Audio transcription.
 - `groq` — `whisper-large-v3-turbo` with `no_speech_prob > 0.8` filtering.
 - `deepgram` — Deepgram Nova-3.
+- `soniox` — Optional unified real-time STT + translation (`wss://stt-rt.soniox.com/transcribe-websocket`, `stt-rt-v6`) with native code-switching and diarization.
 
-### Real-Time Translation & Paragraph Grouping
-- Gemini SSE streaming translation (`streamGenerateContent?alt=sse`), defaulting to `gemini-3.5-flash-lite`.
+### Real-Time Translation, UX & Stabilization
+- Gemini SSE streaming translation (`streamGenerateContent?alt=sse`), defaulting to `gemini-3.5-flash-lite` (with `gemini-3.8-flash` default for polishing & summaries).
 - `ModelHealthTracker` sticky failover across:
   1. `gemini-3.5-flash-lite`
   2. `gemini-3.1-flash-lite`
   3. `gemini-2.5-flash-lite`
   4. `gemini-3.6-flash`
-- Cohesive multi-sentence paragraph grouping (`committedText` / `liveText`), incremental tail translation, and rolling `refineContext`.
+- **`LocalAgreement-2` (`computeStablePrefix`)** prefix stabilization with 2-token holdback & negation-safe reset to reduce caption flicker.
+- **Custom vocabulary / glossary** injected across Gemini Live setup, translation/polish/summary prompts, Groq, and Deepgram.
+- **Editorial paragraph-first bilingual layout** (`committedText` / `liveText`), incremental tail translation, rolling `refineContext`, copy-paragraph controls, scroll-up auto-scroll pause with **`Jump to latest ↓`** pill, and single-reconnect `setLanguages`.
+- Scrollable sidebar and clickable top-right `#connection-badge` pill shortcut to Connection settings (with `remember-keys` defaulted to `true` on fresh installs).
 
 ### Audio Processing Pipeline
-- `voice-focus` vs `raw-dialogue` modes.
+- `voice-focus` (default) vs `raw-dialogue` modes.
+- Pure-JS **256-pt STFT Decision-Directed Wiener denoiser + Spectral-Flatness VAD** in `www/js/audio-worklet.js` (zero external dependencies, strict CSP).
 - 4th-order Butterworth voice-band SNR VAD (`VadSegmenter`).
 - Noise-floor soft gating (`PcmGateCore`), hardware sample-rate resampling to `16000` Hz, and non-speech/music hallucination filtering.
 - iOS `AudioContext` gesture unlock + interruption/route-change recovery.
 - Native `AVAudioSession` configured in Swift with `.playAndRecord`, mode `.measurement`, and `[.defaultToSpeaker, .allowBluetooth, .mixWithOthers]`.
 
-### Conversation Workflow, History, Export & Security
+### Conversation Workflow, Multi-Level Summaries, History, Export & Security
 - Manual `Start listening` (no auto-start on launch).
 - `Pause` / `Resume` (immediate auto-flush and translation on `Pause`).
-- Live Spoken/Target language switching and `Swap`.
+- Live Spoken/Target language switching and `Swap` (single reconnect).
 - `Presentation view` mode.
-- `End` session -> IndexedDB `HistoryStore` save (100-entry cap, searchable by title, summary, transcript, and language; delete) -> Gemini Summary (`title`, `overview`, `keyPoints`, `actionItems` with 503 retry and model fallback) -> `View full script`.
+- `End` session → IndexedDB `HistoryStore` save (100-entry cap, searchable by title, summary, section notes, transcript, and language; delete) → **Multi-level Gemini Summary** (**Brief | Standard | Detailed**):
+  - **160,000-char transcript budget** with compact single-language fallback and **2-stage hierarchical map-reduce chunking** (up to 12 chunks) so long conversations are never truncated.
+  - Tailored budgets & prompts: **Brief** (`1536` tokens / `30s`), **Standard** (default, `4096` tokens / `45s`), **Detailed** (`8192` tokens / `75s`).
+  - Structured multi-paragraph `overview`, chronological **Topic Breakdown** (`sections` with time-range pills & bullets), `keyPoints`, `actionItems`, and `openQuestions`.
+  - **Per-level caching** in `summary.levels` (instant tab switching with 0 extra API calls), **Copy summary** (Markdown), **Regenerate**, default level selector in Connection settings, and legacy summary migration.
+- `View full script` with bilingual paragraph grouping and copy controls.
 - TXT / SRT / JSON export (native `UIActivityViewController` Share Sheet on iOS; Web Share / download in PWA).
 - Zero-plaintext `EncryptedKeyStore`:
   - Native iOS: Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) via `PolyglotNativePlugin.swift`.
@@ -52,9 +63,9 @@ This document transfers full context from the Windows planning/implementation se
 | Path | Purpose |
 |---|---|
 | `www/index.html`, `www/css/styles.css` | UI layout, standard & `Presentation view` styles, safe-area rules |
-| `www/js/core.js` | Paragraph grouping, tail translation, `refineContext`, `ModelHealthTracker`, Gemini SSE translation, Summary |
-| `www/js/speech.js` | All 4 STT providers (`gemini-live`, `gemini`, `groq`, `deepgram`) & fallback |
-| `www/js/vad.js`, `www/js/audio-dsp.js`, `www/js/audio-worklet.js`, `www/js/audio-capture.js` | Voice-band SNR VAD, DSP filtering, PCM noise-floor gate, resampling, iOS audio lifecycle |
+| `www/js/core.js` | Paragraph grouping, `LocalAgreement-2`, custom vocabulary, `ModelHealthTracker`, Gemini SSE translation, multi-level Summary (`brief`/`standard`/`detailed` + map-reduce) |
+| `www/js/speech.js` | All 6 STT providers (`gemini-live-translate`, `gemini-live`, `gemini`, `groq`, `deepgram`, `soniox`) & cascading fallback |
+| `www/js/vad.js`, `www/js/audio-dsp.js`, `www/js/audio-worklet.js`, `www/js/audio-capture.js` | Voice-band SNR VAD, DSP filtering, STFT Wiener denoiser + spectral-flatness VAD, PCM noise-floor gate, resampling, iOS audio lifecycle |
 | `www/js/history.js`, `www/js/security.js` | IndexedDB `HistoryStore` and `EncryptedKeyStore` |
 | `www/js/native-bridge.js`, `www/js/renderer.js` | Capacitor/native bridge abstraction and UI controller |
 | `www/manifest.webmanifest`, `www/sw.js`, `www/mark.svg` | PWA fallback support and branding |
@@ -68,7 +79,7 @@ This document transfers full context from the Windows planning/implementation se
 ## 4. Verification Status (From Windows Session)
 - **Passed on Windows:**
   - `check`: exit `0` (`19` JS/MJS files, `4` JSON files).
-  - `test`: exit `0` — **66 passed, 0 failed, 0 skipped** across `core.test.mjs` (43), `audio.test.mjs` (10), `persistence-security.test.mjs` (5), `ios-packaging.test.mjs` (4), `ui-workflow.test.mjs` (3), and `ui-viewport.test.mjs` (1 — 12 iPhone 13–17 portrait/landscape viewports x 6 UI states via headless Chrome CDP).
+  - `test`: exit `0` — **77 passed, 0 failed, 0 skipped** across `core.test.mjs`, `audio.test.mjs`, `persistence-security.test.mjs`, `ios-packaging.test.mjs`, `ui-workflow.test.mjs`, and `ui-viewport.test.mjs` (12 iPhone 13–17 portrait/landscape viewports × 6 UI states including multi-level summary controls via headless Chrome CDP).
   - Independent Gate 2 parity review & challenger verification passed against the desktop reference app.
 - **Not yet executed (requires macOS / real device):**
   - Real `xcodebuild` / Swift compilation against Capacitor 7 on macOS.
@@ -109,7 +120,7 @@ This document transfers full context from the Windows planning/implementation se
    - **Pause / Resume**: auto-flushes pending text & translates immediately; test Siri/phone-call interruption recovery.
    - Live **Spoken/Target language switching** and **Swap**.
    - **Presentation view** (portrait & landscape safe-area / Dynamic Island / notch check).
-   - **End** -> saved to History -> Gemini Summary generated -> **View full script**.
+   - **End** -> saved to History -> Gemini Summary generated -> switch **Brief | Standard | Detailed** tabs (verifying Topic Breakdown, Open Questions, cached instant switch, Copy summary, and Regenerate) -> **View full script**.
    - **History search** (title, summary, transcript, language) & **delete**.
    - **Export** (TXT / SRT / JSON) via iOS Share Sheet.
 
