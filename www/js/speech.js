@@ -192,8 +192,8 @@ class SpeechSession {
       deps = settingsOrOptions;
     }
 
-    this.settings = { sttProvider: 'gemini-live', source: 'auto', liveInterval: 1500, noiseMode: 'voice-focus', refineContext: true, ...settingsInput };
-    this.effectiveProvider = this.settings.sttProvider || 'gemini-live';
+    this.settings = { sttProvider: 'gemini-live-translate', source: 'auto', liveInterval: 1500, noiseMode: 'voice-focus', refineContext: true, ...settingsInput };
+    this.effectiveProvider = this.settings.sttProvider || 'gemini-live-translate';
     this.keys = { ...(keysInput || {}) };
     this.emit = typeof emitFn === 'function' ? emitFn : (() => {});
     this.fetchImpl = deps.fetchImpl || globalThis.fetch;
@@ -971,9 +971,21 @@ class SpeechSession {
     this.audioSecondsSent = 0;
 
     if (this.provider() === 'gemini-live-translate') {
-      await this.connectGeminiLive();
-      this.emit({ type: 'connected', provider: this.effectiveProvider });
-      return;
+      try {
+        await this.connectGeminiLive();
+        this.emit({ type: 'connected', provider: this.effectiveProvider });
+        return;
+      } catch (error) {
+        if (!error?.fallbackEligible) throw error;
+        this.effectiveProvider = 'gemini-live';
+        this.liveMinimalSetup = false;
+        this.liveReady = false;
+        this.socket = null;
+        this.emit({
+          type: 'notice',
+          message: 'Gemini Live Translate unavailable on this key; switched to Gemini Live Streaming.',
+        });
+      }
     }
 
     if (this.provider() === 'soniox') {
@@ -2481,8 +2493,43 @@ class SpeechSession {
   }
 
   async setLanguages(source, target) {
-    if (target) this.setTarget(target);
-    if (source) await this.setSource(source);
+    const nextSource = source || this.settings.source;
+    const nextTarget = target || this.settings.target;
+    const sourceChanged = this.settings.source !== nextSource;
+    const targetChanged = this.settings.target !== nextTarget;
+    if (!sourceChanged && !targetChanged) return;
+    this.flushPendingOrphan(true);
+    this.sealActiveParagraph(true);
+    if (sourceChanged) this.recentLiveCommitted = [];
+    this.settings.source = nextSource;
+    this.settings.target = nextTarget;
+    if (this.provider() === 'gemini-live-translate' || this.provider() === 'gemini-live') {
+      if (!this.stopping && !this.closed && this.socket) {
+        const needReconnect = this.provider() === 'gemini-live-translate'
+          ? (sourceChanged || targetChanged)
+          : (sourceChanged && !this.liveMinimalSetup);
+        if (needReconnect) {
+          if (this.paused) this.liveNeedsReconnect = true;
+          else await this.reconnectGeminiLive();
+        }
+      }
+      return;
+    }
+    if (this.provider() === 'soniox') {
+      if (!this.stopping && !this.closed && this.socket) {
+        if (this.paused) this.liveNeedsReconnect = true;
+        else await this.reconnectSoniox();
+      }
+      return;
+    }
+    if (this.provider() === 'deepgram') {
+      if (sourceChanged && this.socket && !this.stopping && !this.closed) {
+        this.settings.source = '';
+        await this.setSource(nextSource);
+      }
+      return;
+    }
+    if (sourceChanged) this.vad?.flush();
   }
 
   retry(id) {

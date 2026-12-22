@@ -57,7 +57,7 @@
       <div class="section-kicker">AUDIO INPUT <span class="tiny-dot" id="input-dot"></span></div>
       <label class="field-label" for="microphone">Microphone</label>
       <select id="microphone"><option value="default">System default microphone</option></select>
-      <div class="auto-language"><span class="globe-small"><svg><use href="#i-globe"/></svg></span><div><strong id="stt-summary-title">Gemini Live Streaming</strong><span id="stt-summary-detail">Free tier · real-time captions</span></div></div>
+      <div class="auto-language"><span class="globe-small"><svg><use href="#i-globe"/></svg></span><div><strong id="stt-summary-title">Gemini Live Translate</strong><span id="stt-summary-detail">Single-hop · fastest direct translation</span></div></div>
       <div class="noise-mode-badge" id="noise-mode-badge"><span class="noise-mode-dot"></span><span id="noise-mode-summary">Voice focus active</span></div>
       <p class="side-note">Switch spoken or target languages anytime, or pause without ending the session.</p>
     </div>
@@ -205,7 +205,7 @@
       </div>
     </section>
 
-    <footer class="app-footer"><span id="footer-providers">Powered by Gemini</span><span>Live captions may revise as speech is recognized.</span></footer>
+    <footer class="app-footer"><span id="footer-providers">Powered by Gemini Live Translate</span><span>Live captions may revise as speech is recognized.</span></footer>
   </main>
 
   <div id="toast" class="toast" role="status" hidden></div>
@@ -223,8 +223,8 @@
 
       <label class="settings-label" for="stt-provider">Speech-to-text service <span>Free options</span></label>
       <select id="stt-provider">
+        <option value="gemini-live-translate">Gemini Live Translate (Recommended · fastest single-hop)</option>
         <option value="gemini-live">Gemini Live Streaming (Free tier · real-time while speaking)</option>
-        <option value="gemini-live-translate">Gemini Live Translate (Single-hop · fastest direct translation)</option>
         <option value="gemini">Gemini Audio (Free tier · pause-based single call)</option>
         <option value="groq">Groq Whisper (Free daily tier)</option>
         <option value="deepgram">Deepgram Nova-3 ($200 free credit)</option>

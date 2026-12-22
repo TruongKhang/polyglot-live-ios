@@ -83,10 +83,10 @@ test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization',
   assert.equal(normalizeLanguageTag('zh-TW'), 'zh-TW');
   assert.equal(normalizeLanguageTag('', 'auto'), 'auto');
 
-  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini-live-translate', 'gemini', 'groq', 'deepgram', 'soniox']);
+  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live-translate', 'gemini-live', 'gemini', 'groq', 'deepgram', 'soniox']);
 
   assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
-    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true,
+    source: 'auto', target: 'en', sttProvider: 'gemini-live-translate', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true,
   });
   const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false });
   assert.deepEqual(valid, {
@@ -726,7 +726,7 @@ test('Gemini Live SpeechSession streams interim & final transcripts, flushes on 
   assert.equal(setup.realtimeInputConfig.automaticActivityDetection.prefixPaddingMs, 300);
   assert.equal(setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 650);
   assert.equal(
-    new SpeechSession({ noiseMode: 'raw-dialogue' }, { gemini: 'k' }, () => {}).buildGeminiLiveSetup(false)
+    new SpeechSession({ sttProvider: 'gemini-live', noiseMode: 'raw-dialogue' }, { gemini: 'k' }, () => {}).buildGeminiLiveSetup(false)
       .setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity,
     'START_SENSITIVITY_HIGH',
   );
@@ -1903,7 +1903,7 @@ test('long-conversation resilience suppresses interim/polish on 429, gates tiny 
 test('parseCustomVocabulary, valid Live enums, LocalAgreement-2, gemini-live-translate, and soniox streaming', async () => {
   assert.deepEqual(parseCustomVocabulary('  Kubernetes, 번호판\nkubernetes; Polyglot Live,  '), ['Kubernetes', '번호판', 'Polyglot Live']);
 
-  const live = new SpeechSession({ source: 'ko', target: 'en', noiseMode: 'voice-focus', customVocabulary: '번호판' }, { gemini: 'gem-key' }, () => {});
+  const live = new SpeechSession({ sttProvider: 'gemini-live', source: 'ko', target: 'en', noiseMode: 'voice-focus', customVocabulary: '번호판' }, { gemini: 'gem-key' }, () => {});
   const setup = live.buildGeminiLiveSetup(false);
   assert.deepEqual(setup.setup.inputAudioTranscription.customVocabulary, ['번호판']);
   assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
@@ -1966,5 +1966,66 @@ test('parseCustomVocabulary, valid Live enums, LocalAgreement-2, gemini-live-tra
     assert.equal(sxEvents.filter(e => e.type === 'translation').at(-1).done, true);
   } finally {
     sx.dispose();
+  }
+});
+
+test('default setup cascades gemini-live-translate -> gemini-live and setLanguages performs a single reconnect', async () => {
+  const defaults = normalizeSettings({});
+  assert.equal(defaults.sttProvider, 'gemini-live-translate');
+  assert.equal(defaults.model, 'gemini-3.5-flash-lite');
+  assert.equal(defaults.polishModel, 'gemini-3.8-flash');
+  assert.equal(defaults.liveInterval, 1500);
+  assert.equal(defaults.noiseMode, 'voice-focus');
+  assert.equal(defaults.refineContext, true);
+  assert.equal(defaults.remember, true);
+
+  const sockets = [];
+  const events = [];
+  class FallbackSocket extends EventEmitter {
+    constructor() { super(); this.readyState = 1; this.bufferedAmount = 0; this.sent = []; sockets.push(this); queueMicrotask(() => this.emit('open')); }
+    send(payload) {
+      const msg = JSON.parse(payload);
+      this.sent.push(msg);
+      if (msg.setup?.model === `models/${GEMINI_LIVE_TRANSLATE_MODEL}`) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ error: { message: 'Model not enabled' } })));
+      } else if (msg.setup?.model === `models/${GEMINI_LIVE_STT_MODEL}`) {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; this.emit('close'); }
+  }
+  const fb = new SpeechSession({ source: 'ko', target: 'en' }, { gemini: 'gem-key' }, e => events.push(e), { WebSocketImpl: FallbackSocket });
+  try {
+    await fb.start(16000, 0);
+    assert.equal(fb.provider(), 'gemini-live');
+    assert.ok(events.some(e => e.type === 'notice' && /switched to Gemini Live Streaming/i.test(e.message)));
+    assert.ok(events.some(e => e.type === 'connected' && e.provider === 'gemini-live'));
+  } finally {
+    fb.dispose();
+  }
+
+  const swapSockets = [];
+  class SwapSocket extends EventEmitter {
+    constructor() { super(); this.readyState = 1; this.bufferedAmount = 0; this.sent = []; swapSockets.push(this); queueMicrotask(() => this.emit('open')); }
+    send(payload) {
+      const msg = JSON.parse(payload);
+      this.sent.push(msg);
+      if (msg.setup) queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; }
+  }
+  const sw = new SpeechSession({ source: 'ko', target: 'en' }, { gemini: 'gem-key' }, () => {}, { WebSocketImpl: SwapSocket });
+  try {
+    await sw.start(16000, 0);
+    assert.equal(swapSockets.length, 1);
+    await sw.setLanguages('en', 'ko');
+    assert.equal(swapSockets.length, 2);
+    assert.equal(sw.settings.source, 'en');
+    assert.equal(sw.settings.target, 'ko');
+    assert.equal(swapSockets[1].sent[0].setup.generationConfig.translationConfig.targetLanguageCode, 'ko-KR');
+  } finally {
+    sw.dispose();
   }
 });

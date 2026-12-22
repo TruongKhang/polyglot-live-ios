@@ -727,7 +727,7 @@ export function createPolyglotBridge(options = {}) {
         });
         return liveOk
           ? 'Gemini Live Translate (single-hop) is working.'
-          : 'Gemini translation is working (Gemini Live Translate unavailable on this key).';
+          : 'Gemini translation is working (Gemini Live Translate unavailable on this key; app will auto-fallback to Gemini Live Streaming).';
       }
 
       if (testSettings.sttProvider === 'gemini-live') {
@@ -892,8 +892,7 @@ export function createPolyglotBridge(options = {}) {
       settings.source = source;
       settings.target = target;
       persistNonSecretSettings();
-      speech?.setTarget(target);
-      await speech?.setSource(source);
+      await speech?.setLanguages(source, target);
       return { source: settings.source, target: settings.target };
     },
 

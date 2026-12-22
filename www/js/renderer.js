@@ -262,7 +262,7 @@ function updateNoiseModeBadge() {
 
 function refreshConfig() {
   const ready = isConfigured();
-  const meta = STT_META[config.sttProvider] || STT_META['gemini-live'];
+  const meta = STT_META[config.sttProvider] || STT_META['gemini-live-translate'];
   $('connection-title').textContent = ready ? 'APIs connected' : 'Connect your APIs';
   $('connection-description').textContent = ready ? `${meta.short} configured` : meta.short;
   $('stt-summary-title').textContent = meta.title;
@@ -289,7 +289,7 @@ function setRecordUI(state) {
 
   const active = state === 'listening' || state === 'paused';
   const effective = active && activeProvider ? activeProvider : config?.sttProvider;
-  const meta = STT_META[effective] || STT_META['gemini-live'];
+  const meta = STT_META[effective] || STT_META['gemini-live-translate'];
   const busy = state === 'connecting' || state === 'stopping';
 
   $('end-button').hidden = !active;
@@ -622,9 +622,9 @@ api.onEvent(event => {
       setTranslationDOM(row.element, 'Translation unavailable', '');
     }
   } else if (event.type === 'connected') {
-    activeProvider = event.provider || config?.sttProvider || 'gemini-live';
-    const meta = STT_META[activeProvider] || STT_META['gemini-live'];
-    const fallbackNote = config?.sttProvider === 'gemini-live' && activeProvider === 'gemini' ? ' (fallback)' : '';
+    activeProvider = event.provider || config?.sttProvider || 'gemini-live-translate';
+    const meta = STT_META[activeProvider] || STT_META['gemini-live-translate'];
+    const fallbackNote = config?.sttProvider && activeProvider !== config.sttProvider ? ' (fallback)' : '';
     $('footer-providers').textContent = `${meta.footer}${fallbackNote}`;
     if (recording) setRecordUI(paused ? 'paused' : 'listening');
   } else if (event.type === 'activity') {
@@ -667,7 +667,7 @@ api.onEvent(event => {
   } else if (event.type === 'stopped') {
     void cleanupAudio();
     activeProvider = null;
-    if (config) $('footer-providers').textContent = (STT_META[config.sttProvider] || STT_META['gemini-live']).footer;
+    if (config) $('footer-providers').textContent = (STT_META[config.sttProvider] || STT_META['gemini-live-translate']).footer;
     if (recording) {
       if (!paused) elapsed = nowElapsed();
       recording = false;
@@ -1113,7 +1113,7 @@ function syncSttProviderUI() {
   $('groq-key-wrap').hidden = provider !== 'groq';
   $('deepgram-key-wrap').hidden = provider !== 'deepgram';
   if ($('soniox-key-wrap')) $('soniox-key-wrap').hidden = provider !== 'soniox';
-  $('stt-provider-hint').textContent = (STT_META[provider] || STT_META['gemini-live']).hint;
+  $('stt-provider-hint').textContent = (STT_META[provider] || STT_META['gemini-live-translate']).hint;
 }
 
 function clearSecretInputs() {

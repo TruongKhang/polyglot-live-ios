@@ -305,7 +305,7 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     const secretGeminiKey = 'AIzaSyTestWorkflowKey_987654321';
     await session.type('#gemini-key', secretGeminiKey);
     await session.click('#test-button');
-    await session.waitFor('/Gemini Live streaming \\+ Gemini translation are working\\./.test(document.getElementById("settings-status").textContent)');
+    await session.waitFor('/Gemini Live Translate \\(single-hop\\) is working\\./.test(document.getElementById("settings-status").textContent)');
     await session.click('#close-settings');
     await session.waitFor('document.getElementById("settings-dialog").open === false');
 
@@ -346,7 +346,7 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     await session.eval(`(() => {
       const sock = window.__mockLiveSockets[${firstSocketIdx}];
       sock.emitServerMessage({ serverContent: { interimInputTranscription: { text: '오늘 회의를' } } });
-      sock.emitServerMessage({ serverContent: { inputTranscription: { text: '오늘 회의를 시작할게요.', finished: true } } });
+      sock.emitServerMessage({ serverContent: { inputTranscription: { text: '오늘 회의를 시작할게요.', finished: true }, outputTranscription: { text: "Let us start today's meeting." } } });
     })()`);
 
     await session.waitFor(`(() => {
@@ -357,7 +357,7 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     // 4. Pause auto-flushes buffered interim speech and translates it.
     await session.eval(`(() => {
       const sock = window.__mockLiveSockets[${firstSocketIdx}];
-      sock.emitServerMessage({ serverContent: { interimInputTranscription: { text: '지금 바로 확인할게요.' } } });
+      sock.emitServerMessage({ serverContent: { interimInputTranscription: { text: '지금 바로 확인할게요.' }, outputTranscription: { text: 'I will check right away.' } } });
     })()`);
     await session.waitFor(`(() => {
       return [...document.querySelectorAll('#transcript .source-text')].some(el => el.textContent.includes('지금 바로 확인할게요.'));
@@ -390,7 +390,7 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     const activeSocketIdx = await session.eval('window.__mockLiveSockets.length - 1');
     await session.eval(`(() => {
       const sock = window.__mockLiveSockets[${activeSocketIdx}];
-      sock.emitServerMessage({ serverContent: { inputTranscription: { text: 'Xin chào mọi người.', finished: true } } });
+      sock.emitServerMessage({ serverContent: { inputTranscription: { text: 'Xin chào mọi người.', finished: true }, outputTranscription: { text: '여러분 안녕하세요.' } } });
     })()`);
     await session.waitFor(`(() => {
       return [...document.querySelectorAll('#transcript .translation-text')].some(el => el.textContent.includes('여러분 안녕하세요.'));

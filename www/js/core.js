@@ -11,8 +11,8 @@ const LANGUAGES = {
 };
 
 const STT_PROVIDERS = {
+  'gemini-live-translate': 'Gemini Live Translate (Recommended · fastest single-hop)',
   'gemini-live': 'Gemini Live Streaming (Free tier · real-time while speaking)',
-  'gemini-live-translate': 'Gemini Live Translate (Single-hop · fastest direct translation)',
   gemini: 'Gemini Audio (Free tier · pause-based single call)',
   groq: 'Groq Whisper (Free daily tier)',
   deepgram: 'Deepgram Nova-3 ($200 free credit)',
@@ -344,7 +344,7 @@ function normalizeSettings(input = {}) {
   return {
     source: input.source === 'auto' || Object.hasOwn(LANGUAGES, input.source) ? input.source : 'auto',
     target: Object.hasOwn(LANGUAGES, input.target) ? input.target : 'en',
-    sttProvider: Object.hasOwn(STT_PROVIDERS, input.sttProvider) ? input.sttProvider : 'gemini-live',
+    sttProvider: Object.hasOwn(STT_PROVIDERS, input.sttProvider) ? input.sttProvider : 'gemini-live-translate',
     model: /^gemini-[a-z0-9.-]{1,80}$/.test(input.model || '') ? input.model : DEFAULT_GEMINI_MODEL,
     polishModel,
     liveInterval: [0, 1000, 1500, 1800, 3000, 5000].includes(Number(input.liveInterval)) ? Number(input.liveInterval) : 1500,
