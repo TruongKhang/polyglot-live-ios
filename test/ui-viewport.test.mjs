@@ -150,6 +150,8 @@ test('iPhone 13-17 portrait and landscape viewport layout, safe-areas, and dialo
       await assertLayoutHealthy(session, `${vp.name} [Summary]`, [
         '#sidebar-toggle', '#pin-button', '#summary-back', '#summary-export-format',
         '#summary-export-button', '#toggle-script-button', '#summary-new-button',
+        '#summary-level-brief', '#summary-level-standard', '#summary-level-detailed',
+        '#copy-summary-button', '#regenerate-summary-button',
       ], { checkVertical: false });
 
       await session.click('#toggle-script-button');

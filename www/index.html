@@ -41,6 +41,9 @@
     <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5m6-6-6 6 6 6"/></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3Z"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.34 5.66L20 14"/><path d="M20 4v7h-7"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></symbol>
   </svg>
 
   <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
@@ -144,17 +147,35 @@
       </div>
 
       <div class="summary-body" id="summary-content">
-        <div class="summary-loading" id="summary-loading" hidden><span class="status-dot"></span><span>Generating conversation summary with Gemini…</span></div>
+        <div class="summary-level-bar">
+          <div class="summary-level-group">
+            <div class="summary-level-switcher" role="tablist" aria-label="Summary detail level">
+              <button id="summary-level-brief" class="summary-level-tab" type="button" role="tab" data-summary-level="brief" aria-selected="false"><span>Brief</span><i class="level-cached-dot" aria-hidden="true"></i></button>
+              <button id="summary-level-standard" class="summary-level-tab active" type="button" role="tab" data-summary-level="standard" aria-selected="true"><span>Standard</span><i class="level-cached-dot" aria-hidden="true"></i></button>
+              <button id="summary-level-detailed" class="summary-level-tab" type="button" role="tab" data-summary-level="detailed" aria-selected="false"><span>Detailed</span><i class="level-cached-dot" aria-hidden="true"></i></button>
+            </div>
+            <span class="summary-level-hint" id="summary-level-hint">Balanced overview &amp; topic breakdown</span>
+          </div>
+          <div class="summary-level-actions">
+            <button id="copy-summary-button" class="button quiet summary-action-btn" type="button"><svg><use href="#i-copy"/></svg><span>Copy summary</span></button>
+            <button id="regenerate-summary-button" class="button quiet summary-action-btn" type="button"><svg><use href="#i-refresh"/></svg><span>Regenerate</span></button>
+          </div>
+        </div>
+        <div class="summary-loading" id="summary-loading" hidden><span class="status-dot"></span><span id="summary-loading-text">Generating conversation summary with Gemini…</span></div>
         <div class="summary-error-box" id="summary-error-box" hidden>
           <div><strong>Summary unavailable</strong><p id="summary-error-text"></p></div>
           <button id="retry-summary-button" class="button secondary" type="button">Retry summary</button>
         </div>
         <div class="summary-cards" id="summary-cards">
           <article class="summary-card">
-            <div class="summary-card-kicker"><svg><use href="#i-spark"/></svg>OVERVIEW</div>
-            <p class="summary-overview" id="summary-overview"></p>
+            <div class="summary-card-kicker"><svg><use href="#i-spark"/></svg>OVERVIEW<span class="summary-level-badge" id="summary-level-badge">Standard</span></div>
+            <div class="summary-overview" id="summary-overview"></div>
           </article>
-          <div class="summary-two-col">
+          <article class="summary-card" id="summary-sections-card" hidden>
+            <div class="summary-card-kicker"><svg><use href="#i-layers"/></svg>TOPIC BREAKDOWN<span class="summary-kicker-count" id="summary-sections-count"></span></div>
+            <div class="summary-sections-list" id="summary-sections"></div>
+          </article>
+          <div class="summary-two-col" id="summary-two-col">
             <article class="summary-card">
               <div class="summary-card-kicker">KEY POINTS</div>
               <ul class="summary-list" id="summary-points"></ul>
@@ -164,6 +185,10 @@
               <ul class="summary-list" id="summary-actions"></ul>
             </article>
           </div>
+          <article class="summary-card" id="summary-questions-card" hidden>
+            <div class="summary-card-kicker">OPEN QUESTIONS &amp; FOLLOW-UPS</div>
+            <ul class="summary-list" id="summary-questions"></ul>
+          </article>
         </div>
         <div class="summary-footer-actions">
           <button id="summary-script-footer-button" class="button secondary" type="button"><svg><use href="#i-doc"/></svg><span>View full script</span></button>
@@ -287,6 +312,13 @@
         <option value="1800">Responsive · every 1.8 seconds</option>
         <option value="1500">Smooth · every 1.5 seconds (Recommended)</option>
         <option value="1000">Fast · every 1 second (high API usage)</option>
+      </select>
+
+      <label class="settings-label" for="summary-level">Default summary level <span>Switchable per conversation</span></label>
+      <select id="summary-level">
+        <option value="brief">Brief · quick highlights &amp; key takeaways</option>
+        <option value="standard">Standard · balanced overview &amp; topic breakdown (Recommended)</option>
+        <option value="detailed">Detailed · comprehensive topic-by-topic deep dive</option>
       </select>
 
       <label class="settings-label" for="noise-mode">Audio noise &amp; music handling <span>Microphone filter</span></label>

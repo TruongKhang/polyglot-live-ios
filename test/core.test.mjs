@@ -35,6 +35,9 @@ import {
   transcribeWithGemini,
   transcribeWithGroq,
   TranslationQueue,
+  SUMMARY_LEVELS,
+  DEFAULT_SUMMARY_LEVEL,
+  normalizeSummaryLevel,
   summarizeConversation,
   exportTranscript,
 } from '../www/js/core.js';
@@ -86,11 +89,11 @@ test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization',
   assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live-translate', 'gemini-live', 'gemini', 'groq', 'deepgram', 'soniox']);
 
   assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
-    source: 'auto', target: 'en', sttProvider: 'gemini-live-translate', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true,
+    source: 'auto', target: 'en', sttProvider: 'gemini-live-translate', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true, summaryLevel: 'standard',
   });
-  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false });
+  const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed' });
   assert.deepEqual(valid, {
-    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false,
+    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed',
   });
   assert.equal(normalizeSettings({ sttProvider: 'gemini-live-translate' }).sttProvider, 'gemini-live-translate');
   assert.equal(normalizeSettings({ sttProvider: 'soniox' }).sttProvider, 'soniox');
@@ -1000,6 +1003,128 @@ test('summarizeConversation retries 503 busy errors twice and falls back to seco
   ]);
   assert.equal(summary.title, 'Greeting exchange');
   assert.deepEqual(summary.keyPoints, ['Initial hello exchanged']);
+});
+
+test('summarizeConversation supports brief, standard, and detailed levels with tailored tokens, prompts, and structured sections', async () => {
+  assert.equal(DEFAULT_SUMMARY_LEVEL, 'standard');
+  assert.equal(normalizeSummaryLevel('DETAILED'), 'detailed');
+  assert.equal(normalizeSummaryLevel('unknown'), 'standard');
+  assert.equal(SUMMARY_LEVELS.brief.maxOutputTokens, 1536);
+  assert.equal(SUMMARY_LEVELS.standard.maxOutputTokens, 4096);
+  assert.equal(SUMMARY_LEVELS.detailed.maxOutputTokens, 8192);
+
+  const captured = [];
+  const makeFetch = level => async (_url, options) => {
+    const body = JSON.parse(options.body);
+    captured.push({ level, maxOutputTokens: body.generationConfig.maxOutputTokens, system: body.systemInstruction.parts[0].text });
+    return new Response(JSON.stringify({
+      candidates: [{
+        content: {
+          parts: [{
+            text: JSON.stringify({
+              title: `${level} Meeting Summary`,
+              overview: `Paragraph one for ${level}.\n\nParagraph two for ${level}.`,
+              sections: [
+                { heading: 'Architecture', timeRange: '00:00 – 04:30', summary: 'Reviewed services.', bullets: ['Cut latency by 40%'] },
+                { heading: 'Rollout', timeRange: '04:30 – 09:00', summary: 'Planned phased launch.', bullets: ['Start beta Friday'] },
+              ],
+              keyPoints: ['Latency cut', 'Beta Friday'],
+              actionItems: ['Publish rollout doc by Thursday'],
+              openQuestions: ['Should EU region launch in phase 1?'],
+            }),
+          }],
+        },
+      }],
+    }));
+  };
+
+  const segments = [
+    { text: '지연 시간을 40% 줄였어요.', translation: 'We cut latency by 40%.', speaker: 0, language: 'ko', start: 0 },
+    { text: '금요일에 베타를 시작할까요?', translation: 'Shall we start beta on Friday?', speaker: 1, language: 'ko', start: 270 },
+  ];
+
+  const brief = await summarizeConversation({ segments, source: 'ko', target: 'en', level: 'brief', key: 'k', fetchImpl: makeFetch('brief') });
+  const standard = await summarizeConversation({ segments, source: 'ko', target: 'en', level: 'standard', key: 'k', fetchImpl: makeFetch('standard') });
+  const detailed = await summarizeConversation({ segments, source: 'ko', target: 'en', level: 'detailed', key: 'k', fetchImpl: makeFetch('detailed') });
+
+  assert.equal(captured[0].maxOutputTokens, 1536);
+  assert.equal(captured[1].maxOutputTokens, 4096);
+  assert.equal(captured[2].maxOutputTokens, 8192);
+  assert.match(captured[2].system, /ALL substantive content/i);
+
+  assert.equal(brief.level, 'brief');
+  assert.deepEqual(brief.sections, []);
+  assert.deepEqual(brief.openQuestions, []);
+
+  assert.equal(standard.level, 'standard');
+  assert.equal(standard.sections.length, 2);
+  assert.deepEqual(standard.openQuestions, ['Should EU region launch in phase 1?']);
+
+  assert.equal(detailed.level, 'detailed');
+  assert.equal(detailed.sections.length, 2);
+  assert.equal(detailed.sections[0].timeRange, '00:00 – 04:30');
+  assert.deepEqual(detailed.sections[0].bullets, ['Cut latency by 40%']);
+});
+
+test('summarizeConversation preserves transcripts beyond 24k chars and runs hierarchical map-reduce when over maxTranscriptChars', async () => {
+  const bigSegments = Array.from({ length: 120 }, (_, i) => ({
+    text: `세그먼트 ${i} ` + '내용 '.repeat(60),
+    translation: `Segment ${i} ` + 'details '.repeat(25) + (i === 119 ? 'FINAL_ENDING_MARKER_999' : ''),
+    speaker: i % 2,
+    language: 'ko',
+    start: i * 10,
+  }));
+  let sentTranscript = '';
+  await summarizeConversation({
+    segments: bigSegments,
+    source: 'ko',
+    target: 'en',
+    level: 'detailed',
+    key: 'k',
+    fetchImpl: async (_url, options) => {
+      sentTranscript = JSON.parse(options.body).contents[0].parts[0].text;
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ title: 'Long', overview: 'All covered.', sections: [], keyPoints: [], actionItems: [], openQuestions: [] }) }] } }],
+      }));
+    },
+  });
+  assert.ok(sentTranscript.length > 24000);
+  assert.match(sentTranscript, /FINAL_ENDING_MARKER_999/);
+
+  const calls = [];
+  const chunkSegments = Array.from({ length: 10 }, (_, idx) => ({
+    text: `Part ${idx} original speech text repeating to grow size cleanly. `.repeat(4),
+    translation: `Part ${idx} translated marker END_PART_${idx}. `.repeat(4),
+    speaker: idx % 2,
+    language: 'ko',
+    start: idx * 60,
+  }));
+  const mapped = await summarizeConversation({
+    segments: chunkSegments,
+    source: 'ko',
+    target: 'en',
+    level: 'detailed',
+    key: 'k',
+    maxTranscriptChars: 800,
+    chunkTargetChars: 550,
+    fetchImpl: async (_url, options) => {
+      const userText = JSON.parse(options.body).contents[0].parts[0].text;
+      calls.push(userText);
+      if (userText.startsWith('Transcript part ')) {
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ partSummary: 'Chunk note', sections: [{ heading: 'Topic', timeRange: '00:00 – 01:00', summary: 'Facts', bullets: ['A'] }], keyPoints: ['KP'], actionItems: [], openQuestions: [] }) }] } }],
+        }));
+      }
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ title: 'Marathon', overview: 'Full synthesis.', sections: [{ heading: 'All', timeRange: '00:00 – 10:00', summary: 'Combined.', bullets: ['Done'] }], keyPoints: ['Complete'], actionItems: [], openQuestions: ['Follow-up?'] }) }] } }],
+      }));
+    },
+  });
+  assert.ok(calls.filter(t => t.startsWith('Transcript part ')).length >= 2);
+  assert.equal(calls.filter(t => t.startsWith('Chronological notes ')).length, 1);
+  assert.match(calls.filter(t => t.startsWith('Transcript part ')).at(-1), /END_PART_9/);
+  assert.equal(mapped.title, 'Marathon');
+  assert.deepEqual(mapped.openQuestions, ['Follow-up?']);
 });
 
 test('exports preserve language labels and omit incomplete translations from subtitles', () => {

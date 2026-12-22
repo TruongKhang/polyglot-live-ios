@@ -1,4 +1,4 @@
-import { LANGUAGES } from './core.js';
+import { LANGUAGES, SUMMARY_LEVELS, DEFAULT_SUMMARY_LEVEL, normalizeSummaryLevel } from './core.js';
 
 const DB_NAME = 'polyglot-live-db';
 const DB_VERSION = 1;
@@ -51,18 +51,73 @@ function sanitizeSegment(segment, fallbackTarget = 'en') {
   };
 }
 
-function sanitizeSummary(summary) {
+function sanitizeSummarySections(items, maxSections = 24) {
+  if (!Array.isArray(items)) return [];
+  const out = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const heading = typeof item.heading === 'string' ? item.heading.trim().slice(0, 200) : '';
+    const timeRange = typeof item.timeRange === 'string' ? item.timeRange.trim().slice(0, 64) : '';
+    const summary = typeof item.summary === 'string' ? item.summary.trim().slice(0, 4000) : '';
+    const bullets = sanitizeStringList(item.bullets, 16, 800);
+    if (!heading && !summary && !bullets.length) continue;
+    out.push({ heading, timeRange, summary, bullets });
+    if (out.length >= maxSections) break;
+  }
+  return out;
+}
+
+function sanitizeSummaryVariant(summary, fallbackLevel = DEFAULT_SUMMARY_LEVEL) {
   const s = summary && typeof summary === 'object' ? summary : {};
+  const level = normalizeSummaryLevel(s.level || fallbackLevel);
   const status = ['pending', 'ready', 'failed'].includes(s.status) ? s.status : 'pending';
   return {
+    level,
     title: typeof s.title === 'string' ? s.title.trim().slice(0, 160) : '',
-    overview: typeof s.overview === 'string' ? s.overview.trim().slice(0, 4000) : '',
-    keyPoints: sanitizeStringList(s.keyPoints, 12, 500),
-    actionItems: sanitizeStringList(s.actionItems, 12, 500),
+    overview: typeof s.overview === 'string' ? s.overview.trim().slice(0, 16000) : '',
+    sections: sanitizeSummarySections(s.sections, 24),
+    keyPoints: sanitizeStringList(s.keyPoints, 25, 800),
+    actionItems: sanitizeStringList(s.actionItems, 25, 800),
+    openQuestions: sanitizeStringList(s.openQuestions, 15, 600),
     languages: sanitizeStringList(s.languages, 20, 48),
     generatedAt: s.generatedAt ? sanitizeIsoDate(s.generatedAt, '') : '',
     status,
     error: typeof s.error === 'string' ? s.error.trim().slice(0, 500) : '',
+  };
+}
+
+function sanitizeSummary(summary) {
+  const s = summary && typeof summary === 'object' ? summary : {};
+  const activeLevel = normalizeSummaryLevel(s.level || DEFAULT_SUMMARY_LEVEL);
+  const levels = {};
+  if (s.levels && typeof s.levels === 'object' && !Array.isArray(s.levels)) {
+    for (const key of Object.keys(SUMMARY_LEVELS)) {
+      const entry = s.levels[key];
+      if (entry && typeof entry === 'object') {
+        levels[key] = sanitizeSummaryVariant({ ...entry, level: key }, key);
+      }
+    }
+  }
+
+  const baseVariant = sanitizeSummaryVariant({ ...s, level: activeLevel }, activeLevel);
+  if (Object.keys(levels).length === 0 && (baseVariant.status === 'ready' || baseVariant.status === 'failed')) {
+    levels[activeLevel] = baseVariant;
+  }
+
+  const activeVariant = levels[activeLevel] || baseVariant;
+  return {
+    level: activeLevel,
+    title: activeVariant.title,
+    overview: activeVariant.overview,
+    sections: activeVariant.sections,
+    keyPoints: activeVariant.keyPoints,
+    actionItems: activeVariant.actionItems,
+    openQuestions: activeVariant.openQuestions,
+    languages: activeVariant.languages,
+    generatedAt: activeVariant.generatedAt,
+    status: activeVariant.status,
+    error: activeVariant.error,
+    levels,
   };
 }
 
@@ -252,24 +307,37 @@ class HistoryStore {
     const items = await this.load();
     return items
       .sort((a, b) => Date.parse(b.endedAt || b.createdAt) - Date.parse(a.endedAt || a.createdAt))
-      .map(item => ({
-        id: item.id,
-        title: item.title,
-        createdAt: item.createdAt,
-        endedAt: item.endedAt,
-        duration: item.duration,
-        source: item.source,
-        target: item.target,
-        captionCount: item.captionCount,
-        speakerCount: item.speakerCount,
-        summaryStatus: item.summary.status,
-        overview: item.summary.overview,
-        searchText: item.segments
+      .map(item => {
+        const readyFallback = item.summary.status === 'ready'
+          ? item.summary
+          : ['standard', 'detailed', 'brief']
+            .map(lvl => item.summary.levels?.[lvl])
+            .find(variant => variant?.status === 'ready' && variant.overview);
+        const transcriptSearch = item.segments
           .map(seg => `${seg.text || ''} ${seg.translation || ''}`.trim())
           .filter(Boolean)
-          .join(' ')
-          .slice(0, 6000),
-      }));
+          .join(' ');
+        const sectionSearch = Object.values(item.summary.levels || {})
+          .flatMap(variant => (variant?.sections || []).map(sec => `${sec.heading || ''} ${sec.summary || ''}`.trim()))
+          .filter(Boolean)
+          .join(' ');
+        const combinedSearch = [transcriptSearch, sectionSearch].filter(Boolean).join(' ').slice(0, 6000);
+        return {
+          id: item.id,
+          title: item.title,
+          createdAt: item.createdAt,
+          endedAt: item.endedAt,
+          duration: item.duration,
+          source: item.source,
+          target: item.target,
+          captionCount: item.captionCount,
+          speakerCount: item.speakerCount,
+          summaryStatus: readyFallback ? 'ready' : item.summary.status,
+          summaryLevel: readyFallback?.level || item.summary.level || DEFAULT_SUMMARY_LEVEL,
+          overview: readyFallback?.overview || item.summary.overview,
+          searchText: combinedSearch,
+        };
+      });
   }
 
   async get(id) {
@@ -295,10 +363,14 @@ class HistoryStore {
     const items = await this.load();
     const index = items.findIndex(item => item.id === id);
     if (index === -1) return null;
-    const summary = sanitizeSummary(summaryInput);
+    const existing = items[index];
+    const targetLevel = normalizeSummaryLevel(summaryInput?.level || existing.summary?.level || DEFAULT_SUMMARY_LEVEL);
+    const nextVariant = sanitizeSummaryVariant({ ...summaryInput, level: targetLevel }, targetLevel);
+    const mergedLevels = { ...(existing.summary?.levels || {}), [targetLevel]: nextVariant };
+    const summary = sanitizeSummary({ ...nextVariant, level: targetLevel, levels: mergedLevels });
     const updated = {
-      ...items[index],
-      title: summary.title || items[index].title,
+      ...existing,
+      title: (nextVariant.status === 'ready' && nextVariant.title) ? nextVariant.title : existing.title,
       summary,
     };
     items[index] = updated;
@@ -320,4 +392,4 @@ class HistoryStore {
   }
 }
 
-export { HistoryStore, sanitizeConversation, sanitizeSegment, sanitizeSummary };
+export { HistoryStore, sanitizeConversation, sanitizeSegment, sanitizeSummary, sanitizeSummaryVariant };

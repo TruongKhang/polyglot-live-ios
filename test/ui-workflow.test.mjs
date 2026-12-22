@@ -232,6 +232,54 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
               body: { error: { message: 'Model temporarily overloaded' } },
             };
           }
+          const maxTokens = reqBody?.generationConfig?.maxOutputTokens;
+          if (maxTokens === 8192) {
+            return {
+              status: 200,
+              headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+              body: {
+                candidates: [{
+                  content: {
+                    parts: [{
+                      text: JSON.stringify({
+                        title: 'Project Kickoff Sync (Detailed)',
+                        overview: 'Paragraph one covers kickoff goals.\n\nParagraph two covers follow-ups and ownership.',
+                        sections: [
+                          { heading: 'Kickoff Opening', timeRange: '00:00 – 00:15', summary: 'Team aligned on agenda.', bullets: ['Confirmed immediate check'] },
+                          { heading: 'Cross-Language Update', timeRange: '00:15 – 00:30', summary: 'Switched to Vietnamese to Korean.', bullets: ['Greeted participants'] },
+                        ],
+                        keyPoints: ['Started the meeting', 'Confirmed immediate check', 'Greeted everyone'],
+                        actionItems: ['Share status after checking'],
+                        openQuestions: ['When is the next milestone review?'],
+                      }),
+                    }],
+                  },
+                }],
+              },
+            };
+          }
+          if (maxTokens === 1536) {
+            return {
+              status: 200,
+              headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+              body: {
+                candidates: [{
+                  content: {
+                    parts: [{
+                      text: JSON.stringify({
+                        title: 'Project Kickoff Brief',
+                        overview: 'Quick recap: kicked off the meeting and agreed on an immediate check.',
+                        sections: [],
+                        keyPoints: ['Kicked off meeting'],
+                        actionItems: ['Share status'],
+                        openQuestions: [],
+                      }),
+                    }],
+                  },
+                }],
+              },
+            };
+          }
           return {
             status: 200,
             headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
@@ -439,6 +487,33 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     assert.deepEqual(summaryState.points, ['Started the meeting', 'Confirmed immediate check']);
     assert.deepEqual(summaryState.actions, ['Share status after checking']);
     assert.deepEqual(summaryAttemptModels, ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+
+    // Multi-level summary switching: Detailed -> cached Standard (0 new calls) -> Brief -> Copy
+    await session.click('#summary-level-detailed');
+    await session.waitFor('document.getElementById("summary-level-badge").textContent === "Detailed" && !document.getElementById("summary-sections-card").hidden && !document.getElementById("summary-questions-card").hidden');
+    const detailedCheck = await session.eval(`(() => ({
+      sections: document.querySelectorAll('#summary-sections .summary-section-item').length,
+      questions: [...document.querySelectorAll('#summary-questions li')].map(li => li.textContent),
+      overviewParagraphs: document.querySelectorAll('#summary-overview p').length,
+      detailedCached: document.getElementById('summary-level-detailed').classList.contains('cached'),
+    }))()`);
+    assert.equal(detailedCheck.sections, 2);
+    assert.deepEqual(detailedCheck.questions, ['When is the next milestone review?']);
+    assert.equal(detailedCheck.overviewParagraphs, 2);
+    assert.equal(detailedCheck.detailedCached, true);
+
+    const callsBeforeCachedStandard = summaryAttemptModels.length;
+    await session.click('#summary-level-standard');
+    await session.waitFor('document.getElementById("summary-level-badge").textContent === "Standard" && !document.getElementById("summary-cards").hidden');
+    assert.equal(summaryAttemptModels.length, callsBeforeCachedStandard, 'switching back to cached Standard must not call Gemini');
+
+    await session.click('#summary-level-brief');
+    await session.waitFor('document.getElementById("summary-level-badge").textContent === "Brief" && !document.getElementById("summary-cards").hidden');
+    assert.equal(await session.eval('document.getElementById("summary-sections-card").hidden'), true);
+    assert.equal(await session.eval('document.getElementById("summary-questions-card").hidden'), true);
+    await session.click('#copy-summary-button');
+    await session.click('#summary-level-standard');
+    await session.waitFor('document.getElementById("summary-level-badge").textContent === "Standard"');
 
     // View full script
     await session.click('#toggle-script-button');

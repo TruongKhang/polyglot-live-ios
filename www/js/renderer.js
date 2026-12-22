@@ -23,9 +23,16 @@ let stopResolve = null;
 let resumeAfterSettings = false;
 let currentView = 'live';
 let activeSummary = null;
+let activeSummaryLevel = 'standard';
+let summaryRequestSeq = 0;
 let activeProvider = null;
 let scriptVisible = false;
 let historyItems = [];
+const SUMMARY_LEVEL_META = {
+  brief: { label: 'Brief', hint: 'Quick highlights & key takeaways' },
+  standard: { label: 'Standard', hint: 'Balanced overview & topic breakdown' },
+  detailed: { label: 'Detailed', hint: 'Comprehensive topic-by-topic deep dive' },
+};
 let translationRafId = 0;
 let translationTimerId = 0;
 let scrollTimer = 0;
@@ -928,8 +935,96 @@ function setScriptVisible(visible) {
   if (visible) $('summary-script-scroll').scrollTop = 0;
 }
 
-function renderSummary(record) {
+function normalizeSummaryLevelUI(level) {
+  const key = typeof level === 'string' ? level.trim().toLowerCase() : '';
+  return Object.hasOwn(SUMMARY_LEVEL_META, key) ? key : 'standard';
+}
+
+function resolveSummaryVariant(record, level) {
+  const lvl = normalizeSummaryLevelUI(level);
+  const summary = record?.summary || {};
+  const cached = summary.levels?.[lvl];
+  if (cached && typeof cached === 'object') return cached;
+  const hasLevels = summary.levels && Object.keys(summary.levels).length > 0;
+  if (summary.level === lvl || (!hasLevels && lvl === 'standard')) {
+    return summary;
+  }
+  return {
+    level: lvl,
+    status: 'idle',
+    title: '',
+    overview: '',
+    sections: [],
+    keyPoints: [],
+    actionItems: [],
+    openQuestions: [],
+    error: '',
+  };
+}
+
+function renderSummaryOverview(container, text) {
+  container.replaceChildren();
+  const content = String(text || '').trim() || 'No overview available.';
+  const paragraphs = content.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+  paragraphs.forEach((paragraph, index) => {
+    if (index > 0) container.append(document.createTextNode('\n'));
+    const p = document.createElement('p');
+    p.textContent = paragraph;
+    container.append(p);
+  });
+}
+
+function formatSummaryMarkdown(record, variant, level) {
+  const meta = SUMMARY_LEVEL_META[normalizeSummaryLevelUI(level)] || SUMMARY_LEVEL_META.standard;
+  const lines = [`# ${record?.title || variant?.title || 'Conversation'} (${meta.label} Summary)`, ''];
+  if (variant?.overview) {
+    lines.push('## Overview', variant.overview, '');
+  }
+  if (Array.isArray(variant?.sections) && variant.sections.length) {
+    lines.push('## Topic Breakdown', '');
+    for (const section of variant.sections) {
+      const timeSuffix = section.timeRange ? ` (${section.timeRange})` : '';
+      lines.push(`### ${section.heading || 'Topic'}${timeSuffix}`);
+      if (section.summary) lines.push(section.summary);
+      for (const bullet of (section.bullets || [])) lines.push(`- ${bullet}`);
+      lines.push('');
+    }
+  }
+  if (Array.isArray(variant?.keyPoints) && variant.keyPoints.length) {
+    lines.push('## Key Points', ...variant.keyPoints.map(item => `- ${item}`), '');
+  }
+  if (Array.isArray(variant?.actionItems) && variant.actionItems.length) {
+    lines.push('## Action Items & Decisions', ...variant.actionItems.map(item => `- ${item}`), '');
+  }
+  if (Array.isArray(variant?.openQuestions) && variant.openQuestions.length) {
+    lines.push('## Open Questions & Follow-ups', ...variant.openQuestions.map(item => `- ${item}`), '');
+  }
+  return lines.join('\n').trim();
+}
+
+function copyTextToClipboard(text) {
+  if (navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => fallbackCopyText(text));
+  }
+  return fallbackCopyText(text);
+}
+
+function fallbackCopyText(text) {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.append(area);
+  area.select();
+  try { document.execCommand('copy'); } finally { area.remove(); }
+}
+
+function renderSummary(record, preferredLevel) {
   activeSummary = record;
+  const level = normalizeSummaryLevelUI(preferredLevel || record.summary?.level || config?.summaryLevel || 'standard');
+  activeSummaryLevel = level;
+  const levelMeta = SUMMARY_LEVEL_META[level] || SUMMARY_LEVEL_META.standard;
   $('summary-title').textContent = record.title || 'Conversation';
 
   const meta = $('summary-meta');
@@ -950,17 +1045,77 @@ function renderSummary(record) {
     meta.append(span);
   }
 
-  const summary = record.summary || {};
-  $('summary-loading').hidden = summary.status !== 'pending';
-  $('summary-error-box').hidden = summary.status !== 'failed';
-  if (summary.status === 'failed') {
+  for (const btn of document.querySelectorAll('.summary-level-tab')) {
+    const tabLevel = btn.dataset.summaryLevel;
+    const isActive = tabLevel === level;
+    const isCached = record.summary?.levels?.[tabLevel]?.status === 'ready';
+    btn.classList.toggle('active', isActive);
+    btn.classList.toggle('cached', isCached);
+    btn.setAttribute('aria-selected', String(isActive));
+  }
+  $('summary-level-hint').textContent = levelMeta.hint;
+  $('summary-level-badge').textContent = levelMeta.label;
+  $('summary-loading-text').textContent = `Generating ${levelMeta.label.toLowerCase()} summary with Gemini…`;
+
+  const summary = resolveSummaryVariant(record, level);
+  const isPending = summary.status === 'pending';
+  const isFailed = summary.status === 'failed';
+  const hasReady = summary.status === 'ready';
+
+  $('copy-summary-button').disabled = !hasReady;
+  $('regenerate-summary-button').disabled = isPending;
+  $('summary-loading').hidden = !isPending;
+  $('summary-error-box').hidden = !isFailed;
+  if (isFailed) {
     $('summary-error-text').textContent = summary.error || 'Could not generate summary. You can still view or export the full script.';
   }
 
-  const hasReady = summary.status === 'ready';
   $('summary-cards').hidden = !hasReady;
   if (hasReady) {
-    $('summary-overview').textContent = summary.overview || 'No overview available.';
+    renderSummaryOverview($('summary-overview'), summary.overview);
+
+    const sectionsCard = $('summary-sections-card');
+    const sectionsList = $('summary-sections');
+    sectionsList.replaceChildren();
+    const sections = Array.isArray(summary.sections) ? summary.sections : [];
+    sectionsCard.hidden = sections.length === 0;
+    $('summary-sections-count').textContent = sections.length ? `${sections.length} ${sections.length === 1 ? 'topic' : 'topics'}` : '';
+    for (const section of sections) {
+      const item = document.createElement('div');
+      item.className = 'summary-section-item';
+
+      const head = document.createElement('div');
+      head.className = 'summary-section-head';
+      const heading = document.createElement('h3');
+      heading.className = 'summary-section-title';
+      heading.textContent = section.heading || 'Topic';
+      head.append(heading);
+      if (section.timeRange) {
+        const badge = document.createElement('span');
+        badge.className = 'summary-section-time';
+        badge.textContent = section.timeRange;
+        head.append(badge);
+      }
+      item.append(head);
+
+      if (section.summary) {
+        const desc = document.createElement('p');
+        desc.className = 'summary-section-summary';
+        desc.textContent = section.summary;
+        item.append(desc);
+      }
+      if (section.bullets?.length) {
+        const ul = document.createElement('ul');
+        ul.className = 'summary-list summary-section-bullets';
+        for (const bullet of section.bullets) {
+          const li = document.createElement('li');
+          li.textContent = bullet;
+          ul.append(li);
+        }
+        item.append(ul);
+      }
+      sectionsList.append(item);
+    }
 
     const pointsList = $('summary-points');
     pointsList.replaceChildren();
@@ -978,11 +1133,23 @@ function renderSummary(record) {
 
     const actionsList = $('summary-actions');
     actionsList.replaceChildren();
-    $('summary-actions-card').hidden = !summary.actionItems?.length;
+    const hasActions = Boolean(summary.actionItems?.length);
+    $('summary-actions-card').hidden = !hasActions;
+    $('summary-two-col').classList.toggle('single-col', !hasActions);
     for (const action of (summary.actionItems || [])) {
       const li = document.createElement('li');
       li.textContent = action;
       actionsList.append(li);
+    }
+
+    const questionsList = $('summary-questions');
+    questionsList.replaceChildren();
+    const hasQuestions = Boolean(summary.openQuestions?.length);
+    $('summary-questions-card').hidden = !hasQuestions;
+    for (const question of (summary.openQuestions || [])) {
+      const li = document.createElement('li');
+      li.textContent = question;
+      questionsList.append(li);
     }
   }
 
@@ -997,23 +1164,70 @@ function renderSummary(record) {
   syncParagraphGrouping(scriptList);
 }
 
-async function openSummary(record, { autoSummarize = false } = {}) {
+async function requestSummaryLevel(record, level, { force = false } = {}) {
+  if (!record?.id) return;
+  const targetId = record.id;
+  const targetLevel = normalizeSummaryLevelUI(level);
+  const reqSeq = ++summaryRequestSeq;
+  const existingLevels = { ...(record.summary?.levels || {}) };
+  const cached = existingLevels[targetLevel];
+
+  if (!force && cached?.status === 'ready' && cached.overview) {
+    const instantRecord = {
+      ...record,
+      summary: { ...record.summary, ...cached, level: targetLevel, levels: existingLevels },
+    };
+    renderSummary(instantRecord, targetLevel);
+    api.summarizeHistory(targetId, { level: targetLevel }).then(updated => {
+      if (reqSeq === summaryRequestSeq && activeSummary?.id === targetId && updated) {
+        activeSummary = updated;
+      }
+    }).catch(() => {});
+    return;
+  }
+
+  const pendingVariant = { ...(cached || {}), level: targetLevel, status: 'pending', error: '' };
+  renderSummary({
+    ...record,
+    summary: {
+      ...(record.summary || {}),
+      level: targetLevel,
+      levels: { ...existingLevels, [targetLevel]: pendingVariant },
+    },
+  }, targetLevel);
+
+  try {
+    const updated = await api.summarizeHistory(targetId, { level: targetLevel, force });
+    if (reqSeq === summaryRequestSeq && activeSummary?.id === targetId) {
+      renderSummary(updated, targetLevel);
+    }
+    await refreshHistoryList();
+  } catch (error) {
+    if (reqSeq === summaryRequestSeq && activeSummary?.id === targetId) {
+      const failedVariant = { level: targetLevel, status: 'failed', error: error.message };
+      renderSummary({
+        ...record,
+        summary: {
+          ...(record.summary || {}),
+          level: targetLevel,
+          levels: { ...existingLevels, [targetLevel]: failedVariant },
+        },
+      }, targetLevel);
+    }
+  }
+}
+
+async function openSummary(record, { autoSummarize = false, level } = {}) {
   setScriptVisible(false);
-  renderSummary(record);
+  const initialLevel = normalizeSummaryLevelUI(
+    level || (record.summary?.status === 'ready' ? (record.summary.level || 'standard') : (config?.summaryLevel || 'standard')),
+  );
+  renderSummary(record, initialLevel);
   showView('summary');
 
-  if (autoSummarize && record.summary?.status !== 'ready') {
-    const targetId = record.id;
-    renderSummary({ ...record, summary: { ...(record.summary || {}), status: 'pending' } });
-    try {
-      const updated = await api.summarizeHistory(targetId);
-      if (activeSummary?.id === targetId) renderSummary(updated);
-      await refreshHistoryList();
-    } catch (error) {
-      if (activeSummary?.id === targetId) {
-        renderSummary({ ...record, summary: { ...(record.summary || {}), status: 'failed', error: error.message } });
-      }
-    }
+  const variant = resolveSummaryVariant(record, initialLevel);
+  if (autoSummarize && variant?.status !== 'ready') {
+    await requestSummaryLevel(record, initialLevel, { force: false });
   }
 }
 
@@ -1134,6 +1348,7 @@ function openSettings() {
   $('gemini-model').value = config.model;
   $('gemini-polish-model').value = config.polishModel ?? '';
   $('caption-speed').value = String(config.liveInterval ?? 1500);
+  if ($('summary-level')) $('summary-level').value = normalizeSummaryLevelUI(config.summaryLevel);
   $('noise-mode').value = config.noiseMode || 'voice-focus';
   if ($('custom-vocabulary')) $('custom-vocabulary').value = config.customVocabulary || '';
   $('refine-context').checked = config.refineContext !== false;
@@ -1162,6 +1377,7 @@ async function saveSettings() {
     model: $('gemini-model').value.trim(),
     polishModel: $('gemini-polish-model').value.trim(),
     liveInterval: Number($('caption-speed').value),
+    summaryLevel: $('summary-level')?.value || 'standard',
     noiseMode: $('noise-mode').value || 'voice-focus',
     customVocabulary: $('custom-vocabulary')?.value || '',
     refineContext: $('refine-context').checked,
@@ -1211,8 +1427,29 @@ $('summary-back').addEventListener('click', async () => {
 $('toggle-script-button').addEventListener('click', () => setScriptVisible(!scriptVisible));
 $('summary-script-footer-button').addEventListener('click', () => setScriptVisible(!scriptVisible));
 $('hide-script-button').addEventListener('click', () => setScriptVisible(false));
+for (const btn of document.querySelectorAll('.summary-level-tab')) {
+  btn.addEventListener('click', () => {
+    if (!activeSummary) return;
+    const nextLevel = btn.dataset.summaryLevel;
+    void requestSummaryLevel(activeSummary, nextLevel, { force: false });
+  });
+}
+$('copy-summary-button')?.addEventListener('click', async () => {
+  if (!activeSummary) return;
+  const variant = resolveSummaryVariant(activeSummary, activeSummaryLevel);
+  if (variant?.status !== 'ready') return;
+  try {
+    await copyTextToClipboard(formatSummaryMarkdown(activeSummary, variant, activeSummaryLevel));
+    toast('Summary copied to clipboard.');
+  } catch {
+    toast('Could not copy summary.', true);
+  }
+});
+$('regenerate-summary-button')?.addEventListener('click', () => {
+  if (activeSummary) void requestSummaryLevel(activeSummary, activeSummaryLevel, { force: true });
+});
 $('retry-summary-button').addEventListener('click', () => {
-  if (activeSummary) void openSummary(activeSummary, { autoSummarize: true });
+  if (activeSummary) void requestSummaryLevel(activeSummary, activeSummaryLevel, { force: true });
 });
 $('summary-export-button').addEventListener('click', async () => {
   if (!activeSummary) return;

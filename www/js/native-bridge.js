@@ -1,6 +1,9 @@
 import {
   LANGUAGES,
   STT_PROVIDERS,
+  SUMMARY_LEVELS,
+  DEFAULT_SUMMARY_LEVEL,
+  normalizeSummaryLevel,
   DEFAULT_GEMINI_MODEL,
   DEFAULT_POLISH_MODEL,
   GEMINI_LIVE_STT_MODEL,
@@ -382,6 +385,7 @@ export function createPolyglotBridge(options = {}) {
     storageWarning,
     languages: LANGUAGES,
     sttProviders: STT_PROVIDERS,
+    summaryLevels: SUMMARY_LEVELS,
   });
 
   const validateRequiredKeys = () => {
@@ -1010,16 +1014,32 @@ export function createPolyglotBridge(options = {}) {
       return historyStore.save(input);
     },
 
-    async summarizeHistory(id) {
+    async summarizeHistory(idOrOpts, options = {}) {
       await ensureInitialized();
+      const id = typeof idOrOpts === 'object' && idOrOpts !== null ? idOrOpts.id : idOrOpts;
+      const requestedLevel = typeof idOrOpts === 'object' && idOrOpts !== null
+        ? idOrOpts.level
+        : (typeof options === 'string' ? options : options?.level);
+      const force = typeof idOrOpts === 'object' && idOrOpts !== null
+        ? idOrOpts.force === true
+        : (typeof options === 'object' && options !== null && options.force === true);
       if (typeof id !== 'string' || !id) throw new Error('Invalid conversation ID.');
       const record = await historyStore.get(id);
       if (!record) throw new Error('Conversation not found.');
+      const level = normalizeSummaryLevel(requestedLevel || settings.summaryLevel || DEFAULT_SUMMARY_LEVEL);
+      const cached = record.summary?.levels?.[level];
+      if (!force && cached?.status === 'ready' && cached.overview) {
+        return (await historyStore.updateSummary(id, { ...cached, level })) || {
+          ...record,
+          summary: { ...record.summary, ...cached, level, levels: { ...(record.summary?.levels || {}), [level]: cached } },
+        };
+      }
       try {
         const summary = await summarizeConversation({
           segments: record.segments,
           source: record.source,
           target: record.target,
+          level,
           customVocabulary: settings.customVocabulary,
           model: settings.polishModel || settings.model || DEFAULT_POLISH_MODEL,
           fallbackModels: [...new Set([settings.polishModel, settings.model, DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'].filter(Boolean))],
@@ -1028,12 +1048,12 @@ export function createPolyglotBridge(options = {}) {
         });
         return (await historyStore.updateSummary(id, summary)) || { ...record, summary };
       } catch (error) {
-        const failedSummary = {
-          ...record.summary,
+        const failedVariant = {
+          level,
           status: 'failed',
           error: error.message || 'Could not generate summary.',
         };
-        return (await historyStore.updateSummary(id, failedSummary)) || { ...record, summary: failedSummary };
+        return (await historyStore.updateSummary(id, failedVariant)) || { ...record, summary: failedVariant };
       }
     },
 

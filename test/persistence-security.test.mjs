@@ -166,6 +166,75 @@ test('HistoryStore CRUD, newest-first sort, 100-entry cap, 6000-char searchText,
   assert.deepEqual(await corruptStore.list(), []);
 });
 
+test('HistoryStore caches multiple summary levels non-destructively and migrates legacy records', async () => {
+  const legacy = sanitizeConversation({
+    id: 'conv-legacy',
+    title: 'Legacy Chat',
+    segments: [{ id: 's1', text: 'Hi', translation: 'Hi', start: 0, end: 1 }],
+    summary: { status: 'ready', title: 'Legacy Summary', overview: 'Old format summary.', keyPoints: ['One'] },
+  });
+  assert.equal(legacy.summary.level, 'standard');
+  assert.equal(legacy.summary.levels.standard.status, 'ready');
+  assert.equal(legacy.summary.levels.standard.overview, 'Old format summary.');
+
+  let backing = [];
+  const store = new HistoryStore({
+    async loadAll() { return backing.map(x => structuredClone(x)); },
+    async saveAll(items) { backing = items.map(x => structuredClone(x)); },
+  }, 10);
+
+  await store.save({
+    id: 'conv-multi',
+    title: 'Fallback Title',
+    endedAt: '2026-12-22T10:00:00.000Z',
+    segments: [{ id: 's1', text: 'Discussion', translation: 'Discussion', start: 0, end: 60 }],
+    summary: { status: 'pending' },
+  });
+
+  const withStandard = await store.updateSummary('conv-multi', {
+    level: 'standard',
+    status: 'ready',
+    title: 'Product Roadmap Review',
+    overview: 'Standard overview paragraph.',
+    sections: [{ heading: 'Q1 Goals', timeRange: '00:00 – 01:00', summary: 'Aligned on goals.', bullets: ['Ship v2'] }],
+    keyPoints: ['Ship v2'],
+    actionItems: ['Finalize specs'],
+    openQuestions: ['Pricing tier?'],
+  });
+  assert.equal(withStandard.title, 'Product Roadmap Review');
+  assert.equal(withStandard.summary.levels.standard.sections.length, 1);
+
+  const withDetailed = await store.updateSummary('conv-multi', {
+    level: 'detailed',
+    status: 'ready',
+    title: 'Detailed Product Roadmap Review',
+    overview: 'D'.repeat(6500),
+    sections: [{ heading: 'Deep Dive', timeRange: '00:00 – 01:00', summary: 'Detailed notes.', bullets: ['Detail 1', 'Detail 2'] }],
+    keyPoints: Array.from({ length: 16 }, (_, i) => `Point ${i + 1}`),
+    actionItems: Array.from({ length: 14 }, (_, i) => `Action ${i + 1}`),
+    openQuestions: ['Risk A?', 'Risk B?'],
+  });
+  assert.equal(withDetailed.summary.overview.length, 6500);
+  assert.equal(withDetailed.summary.keyPoints.length, 16);
+  assert.equal(withDetailed.summary.actionItems.length, 14);
+  assert.equal(withDetailed.summary.levels.standard.overview, 'Standard overview paragraph.');
+
+  const afterFailedBrief = await store.updateSummary('conv-multi', {
+    level: 'brief',
+    status: 'failed',
+    error: 'Gemini busy.',
+  });
+  assert.equal(afterFailedBrief.title, 'Detailed Product Roadmap Review');
+  assert.equal(afterFailedBrief.summary.levels.brief.status, 'failed');
+  assert.equal(afterFailedBrief.summary.levels.standard.status, 'ready');
+  assert.equal(afterFailedBrief.summary.levels.detailed.status, 'ready');
+
+  const listed = await store.list();
+  assert.equal(listed[0].summaryStatus, 'ready');
+  assert.equal(listed[0].overview, 'Standard overview paragraph.');
+  assert.match(listed[0].searchText, /Deep Dive/);
+});
+
 test('HistoryStore.save evicts the oldest entry by timestamp even when adapter loadAll returns records sorted ascending by id', async () => {
   const byId = new Map();
   const idbLikeAdapter = {
