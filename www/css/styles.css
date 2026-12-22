@@ -2433,3 +2433,125 @@ dialog select {
   border-radius: 999px;
   padding: 4px 10px;
 }
+
+/* --- Editorial Paragraph-First Bilingual Layout --- */
+.caption-row {
+  border-bottom: 0;
+  transition: background .2s ease;
+}
+
+.caption-row + .caption-row:not(.paragraph-continuation) {
+  border-top: 1px solid #e6ece0;
+  margin-top: 6px;
+}
+
+.caption-cell {
+  padding: 18px 26px 14px;
+  transition: background .25s ease, box-shadow .25s ease;
+}
+
+.caption-row.paragraph-continuation .caption-cell {
+  padding-top: 4px;
+  padding-bottom: 14px;
+}
+
+.caption-row.paragraph-continuation .caption-meta {
+  margin-bottom: 4px;
+  min-height: 16px;
+}
+
+.caption-row.paragraph-continuation .speaker-avatar,
+.caption-row.paragraph-continuation .speaker-name,
+.caption-row.paragraph-continuation .source-cell .caption-language,
+.caption-row.paragraph-continuation .translation-language,
+.caption-row.paragraph-continuation .caption-cell + .caption-cell .caption-meta svg {
+  display: none;
+}
+
+.caption-row.paragraph-continuation .caption-time {
+  opacity: .42;
+  font-size: 9px;
+}
+
+.caption-row.paragraph-continuation:hover .caption-time {
+  opacity: .85;
+}
+
+.caption-text {
+  max-width: 66ch;
+}
+
+.source-text {
+  color: #4c594a;
+  font-size: 15.5px;
+  line-height: 1.75;
+}
+
+.translation-text {
+  color: #192b24;
+  font-size: 17px;
+  line-height: 1.74;
+}
+
+.presentation .translation-text {
+  font-size: 32px;
+  max-width: 48ch;
+  line-height: 1.5;
+}
+
+.caption-row.paragraph-open .caption-cell + .caption-cell,
+.caption-row.interim .caption-cell + .caption-cell {
+  background: #f6fbf0;
+  box-shadow: inset 3px 0 0 #6d9451;
+}
+
+.caption-row .translation-state {
+  font-size: 9px;
+  letter-spacing: .01em;
+}
+
+.caption-row .translation-state.state-done {
+  opacity: 0;
+  transition: opacity .15s ease;
+}
+
+.caption-row:hover .translation-state.state-done {
+  opacity: .75;
+}
+
+.caption-row.refined .translation-state {
+  background: #edf5e4;
+  color: #476c34;
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-weight: 600;
+}
+
+.copy-paragraph-btn {
+  opacity: 0;
+  border: 1px solid #dce4d4;
+  background: #fff;
+  color: #546952;
+  font-size: 9px;
+  font-weight: 500;
+  border-radius: 999px;
+  padding: 2px 8px;
+  margin-left: 6px;
+  transition: opacity .15s ease, background .15s ease, color .15s ease;
+}
+
+.copy-paragraph-btn:hover {
+  background: #edf4e6;
+  color: #234f42;
+}
+
+.caption-row:hover .copy-paragraph-btn,
+.copy-paragraph-btn:focus-visible {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .copy-paragraph-btn {
+    opacity: .65;
+  }
+}

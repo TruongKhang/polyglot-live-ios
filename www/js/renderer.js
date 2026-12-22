@@ -339,11 +339,38 @@ function setTranslationDOM(element, committedText, liveText = '', { isTranslatin
   textEl.classList.toggle('streaming-cursor', isStreaming && !isTranslating);
 }
 
+function setStateLabel(stateEl, label) {
+  if (!stateEl) return;
+  stateEl.textContent = label;
+  stateEl.classList.toggle('state-done', label === 'Translated');
+}
+
+function syncParagraphGrouping(container) {
+  if (!container) return;
+  let prev = null;
+  for (const row of container.querySelectorAll('.caption-row')) {
+    const isContinuation = Boolean(
+      prev
+      && prev.dataset.speaker === row.dataset.speaker
+      && prev.dataset.target === row.dataset.target
+      && prev.dataset.language === row.dataset.language
+      && (Number(row.dataset.start) - Number(prev.dataset.end)) <= 30,
+    );
+    row.classList.toggle('paragraph-continuation', isContinuation);
+    prev = row;
+  }
+}
+
 function createCaptionElement(segment, translationText = '', stateLabel = '', refined = false) {
   const element = document.createElement('article');
   element.className = 'caption-row';
   if (refined) element.classList.add('refined');
-  element.innerHTML = '<div class="caption-cell source-cell"><div class="caption-meta"><span class="speaker-avatar"></span><span class="speaker-name"></span><span class="caption-time"></span><span class="caption-language"></span></div><p class="caption-text source-text" dir="auto"></p></div><div class="caption-cell"><div class="caption-meta"><svg><use href="#i-arrow"/></svg><span class="translation-language"></span><span class="caption-language translation-state"></span></div><p class="caption-text translation-text" dir="auto"><span class="translation-committed"></span><span class="translation-live"></span></p><div class="caption-error" hidden></div><button class="retry-button" type="button" hidden>Retry translation</button></div>';
+  element.dataset.speaker = String(segment.speaker ?? 'none');
+  element.dataset.target = segment.target || '';
+  element.dataset.language = segment.language || '';
+  element.dataset.start = String(segment.start ?? 0);
+  element.dataset.end = String(segment.end ?? segment.start ?? 0);
+  element.innerHTML = '<div class="caption-cell source-cell"><div class="caption-meta"><span class="speaker-avatar"></span><span class="speaker-name"></span><span class="caption-time"></span><span class="caption-language"></span></div><p class="caption-text source-text" dir="auto"></p></div><div class="caption-cell"><div class="caption-meta"><svg><use href="#i-arrow"/></svg><span class="translation-language"></span><span class="caption-language translation-state"></span><button class="copy-paragraph-btn" type="button" aria-label="Copy translated paragraph" title="Copy translation">Copy</button></div><p class="caption-text translation-text" dir="auto"><span class="translation-committed"></span><span class="translation-live"></span></p><div class="caption-error" hidden></div><button class="retry-button" type="button" hidden>Retry translation</button></div>';
 
   element.querySelector('.source-text').textContent = segment.text;
   const avatar = element.querySelector('.speaker-avatar');
@@ -353,7 +380,12 @@ function createCaptionElement(segment, translationText = '', stateLabel = '', re
   element.querySelector('.caption-time').textContent = formatTime(segment.start);
   element.querySelector('.source-cell .caption-language').textContent = displayLanguage(segment.language);
   element.querySelector('.translation-language').textContent = config?.languages?.[segment.target] || segment.target || 'Translation';
-  element.querySelector('.translation-state').textContent = stateLabel;
+  setStateLabel(element.querySelector('.translation-state'), stateLabel);
+  element.querySelector('.copy-paragraph-btn')?.addEventListener('click', () => {
+    const text = element.querySelector('.translation-text')?.textContent?.trim() || '';
+    if (!text) return;
+    navigator.clipboard?.writeText(text).then(() => toast('Translation copied.')).catch(() => {});
+  });
   setTranslationDOM(element, translationText || '[Not translated]', '');
   return element;
 }
@@ -367,11 +399,14 @@ function paintRowTranslation(row) {
     isTranslating: false,
     isStreaming: !row.done && row.streaming !== false,
   });
-  row.element.querySelector('.translation-state').textContent = row.segment.unconfirmed ? 'Speech unconfirmed'
-    : !row.segment.final ? 'Live · may revise'
-    : row.done ? 'Translated'
-    : row.segment.paragraphOpen && committed ? 'Updating translation…'
-    : 'Translating';
+  setStateLabel(
+    row.element.querySelector('.translation-state'),
+    row.segment.unconfirmed ? 'Speech unconfirmed'
+      : !row.segment.final ? 'Live · may revise'
+      : row.done ? (row.refined ? 'Refined' : 'Translated')
+      : row.segment.paragraphOpen && committed ? 'Updating translation…'
+      : 'Translating',
+  );
 }
 
 function flushPendingTranslations() {
@@ -433,6 +468,11 @@ function upsertSegment(segment) {
   const hasExisting = Boolean(row.translation || row.committedText || row.liveText);
   const shrunkOnSplit = !segment.paragraphOpen && prevText && (segment.text || '').length < prevText.length - 2;
   row.segment = { ...segment };
+  row.element.dataset.speaker = String(segment.speaker ?? 'none');
+  row.element.dataset.target = segment.target || '';
+  row.element.dataset.language = segment.language || '';
+  row.element.dataset.start = String(segment.start ?? 0);
+  row.element.dataset.end = String(segment.end ?? segment.start ?? 0);
   row.element.classList.toggle('interim', !segment.final);
   row.element.classList.toggle('paragraph-open', Boolean(segment.paragraphOpen));
   row.element.querySelector('.source-text').textContent = segment.text;
@@ -457,7 +497,7 @@ function upsertSegment(segment) {
     row.refined = false;
     row.element.classList.remove('refined');
     setTranslationDOM(row.element, 'Translating…', '', { isTranslating: true });
-    stateEl.textContent = segment.unconfirmed ? 'Speech unconfirmed' : 'Translating';
+    setStateLabel(stateEl, segment.unconfirmed ? 'Speech unconfirmed' : 'Translating');
   } else if (finalChanged && hasExisting && shrunkOnSplit) {
     pendingTranslationIds.delete(segment.id);
     row.translation = '';
@@ -466,21 +506,22 @@ function upsertSegment(segment) {
     row.done = false;
     row.streaming = false;
     setTranslationDOM(row.element, 'Translating…', '', { isTranslating: true });
-    stateEl.textContent = segment.unconfirmed ? 'Speech unconfirmed' : 'Translating';
+    setStateLabel(stateEl, segment.unconfirmed ? 'Speech unconfirmed' : 'Translating');
   } else if (hasExisting) {
     if (textChanged && (finalChanged || segment.paragraphOpen)) {
       row.done = false;
     }
-    stateEl.textContent = segment.unconfirmed ? 'Speech unconfirmed'
+    setStateLabel(stateEl, segment.unconfirmed ? 'Speech unconfirmed'
       : !segment.final ? 'Live · may revise'
       : row.done ? (row.refined ? 'Refined' : 'Translated')
-      : 'Updating translation…';
+      : 'Updating translation…');
   } else {
-    stateEl.textContent = segment.unconfirmed ? 'Speech unconfirmed' : segment.final ? 'Translating' : 'Live · may revise';
+    setStateLabel(stateEl, segment.unconfirmed ? 'Speech unconfirmed' : segment.final ? 'Translating' : 'Live · may revise');
     if (!isNew && finalChanged) {
       setTranslationDOM(row.element, 'Translating…', '', { isTranslating: true });
     }
   }
+  syncParagraphGrouping($('transcript'));
   updateStats();
   scrollToEnd();
 }
@@ -932,12 +973,13 @@ function renderSummary(record) {
 
   const scriptList = $('summary-script-list');
   scriptList.replaceChildren();
-  $('script-line-count').textContent = `${record.segments.length} captions`;
+  $('script-line-count').textContent = `${record.segments.length} ${record.segments.length === 1 ? 'paragraph' : 'paragraphs'}`;
   for (const seg of record.segments) {
     const stateLabel = seg.refined ? 'Refined' : seg.done ? 'Translated' : seg.translation ? 'Incomplete' : 'Not translated';
     const rowEl = createCaptionElement(seg, seg.translation, stateLabel, seg.refined === true);
     scriptList.append(rowEl);
   }
+  syncParagraphGrouping(scriptList);
 }
 
 async function openSummary(record, { autoSummarize = false } = {}) {

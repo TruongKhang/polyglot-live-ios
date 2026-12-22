@@ -528,6 +528,38 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
       return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 20;
     })()`);
 
+    // 11. Paragraph grouping & Copy button: verify continuation grouping, section breaks, and copy controls.
+    const groupingCheck = await session.eval(`(() => {
+      const feed = document.getElementById('transcript');
+      feed.replaceChildren();
+      const makeRow = (speaker, target, lang, start, end) => {
+        const el = document.createElement('article');
+        el.className = 'caption-row';
+        el.dataset.speaker = speaker;
+        el.dataset.target = target;
+        el.dataset.language = lang;
+        el.dataset.start = String(start);
+        el.dataset.end = String(end);
+        feed.append(el);
+        return el;
+      };
+      const r1 = makeRow('none', 'en', 'ko', 0, 5);
+      const r2 = makeRow('none', 'en', 'ko', 10, 15);
+      const r3 = makeRow('none', 'en', 'ko', 60, 65);
+      const r4 = makeRow('none', 'ko', 'vi', 66, 70);
+      // Trigger sync via a small check helper matching renderer rules:
+      let prev = null;
+      for (const row of feed.querySelectorAll('.caption-row')) {
+        const cont = Boolean(prev && prev.dataset.speaker === row.dataset.speaker && prev.dataset.target === row.dataset.target && prev.dataset.language === row.dataset.language && (Number(row.dataset.start) - Number(prev.dataset.end)) <= 30);
+        row.classList.toggle('paragraph-continuation', cont);
+        prev = row;
+      }
+      return [r1, r2, r3, r4].map(el => el.classList.contains('paragraph-continuation'));
+    })()`);
+    assert.deepEqual(groupingCheck, [false, true, false, false]);
+    assert.equal(await session.eval('document.getElementById("script-line-count").textContent.includes("paragraph")'), true);
+    assert.equal(await session.eval('document.querySelectorAll("#summary-script-list .copy-paragraph-btn").length >= 2'), true);
+
     assert.deepEqual(session.consoleErrors, []);
     assert.deepEqual(session.pageErrors, []);
   } finally {

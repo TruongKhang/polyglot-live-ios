@@ -206,8 +206,8 @@ class SpeechSession {
     this.pendingOrphan = null;
     this.pendingOrphanTimer = null;
     this.sttRetryDelayMs = deps.sttRetryDelayMs ?? 700;
-    this.paragraphGapMs = deps.paragraphGapMs ?? 2800;
-    this.paragraphMaxWeightedChars = deps.paragraphMaxWeightedChars ?? 360;
+    this.paragraphGapMs = deps.paragraphGapMs ?? 6000;
+    this.paragraphMaxWeightedChars = deps.paragraphMaxWeightedChars ?? 680;
     this.paragraphMerge = deps.paragraphMerge !== false;
     this.maxRetainedParagraphs = deps.maxRetainedParagraphs ?? 300;
     this.interimSuppressedUntil = 0;
@@ -530,7 +530,7 @@ class SpeechSession {
     const endsWithPunct = /[.?!。？！…]["'”’)\]]*$/.test(committed);
     const delayMs = (endsWithPunct || weightedTextLen(committed) >= 120)
       ? this.paragraphGapMs
-      : Math.round(this.paragraphGapMs * 2.2);
+      : Math.round(this.paragraphGapMs * 1.7);
     para.sealTimer = setTimeout(() => {
       para.sealTimer = null;
       if (this.activeParagraph === para && !para.sealed) {
