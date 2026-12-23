@@ -193,8 +193,8 @@ class SpeechSession {
       deps = settingsOrOptions;
     }
 
-    this.settings = { sttProvider: 'gemini-live-translate', source: 'auto', liveInterval: 1500, noiseMode: 'voice-focus', refineContext: true, ...settingsInput };
-    this.effectiveProvider = this.settings.sttProvider || 'gemini-live-translate';
+    this.settings = { sttProvider: 'gemini-live', source: 'auto', liveInterval: 1500, noiseMode: 'voice-focus', refineContext: true, ...settingsInput };
+    this.effectiveProvider = this.settings.sttProvider || 'gemini-live';
     this.keys = { ...(keysInput || {}) };
     this.emit = typeof emitFn === 'function' ? emitFn : (() => {});
     this.fetchImpl = deps.fetchImpl || globalThis.fetch;
@@ -2308,19 +2308,20 @@ class SpeechSession {
         return;
       }
 
-      const filteredFinal = filterNonSpeechTranscript(finalResult.text);
-      if (!filteredFinal) {
+      const filteredFinal = filterTranscriptForSource(finalResult.text, source);
+      if (!filteredFinal.text) {
         this.clearActiveLiveTail(id);
         return;
       }
 
-      this.commitClause(filteredFinal, utterance.start, utterance.end, {
+      this.commitClause(filteredFinal.text, utterance.start, utterance.end, {
         clauseId: id,
         speaker: null,
         language: finalResult.language || lastLang,
         target,
-        initialTranslation: finalResult.translation || '',
-        initialDone: Boolean(finalResult.translation),
+        ...(!filteredFinal.contaminated && finalResult.translation
+          ? { initialTranslation: finalResult.translation, initialDone: true }
+          : {}),
         contextSnapshot,
       });
     } catch (error) {

@@ -13,8 +13,8 @@ This document transfers full context from the Windows planning/implementation se
 ## 2. Implemented Feature Parity
 
 ### Speech-to-Text (6 Providers, Best Default Out of the Box)
-- **`gemini-live-translate` (default)** — Single-hop direct speech-to-translation over `BidiGenerateContent` WebSocket (`gemini-4-live-translate`), skipping separate translation REST calls for the lowest latency, with automatic cascading fallback **`gemini-live-translate` → `gemini-live` → `gemini`**.
-- `gemini-live` — `gemini-transcribe-live-1` over `BidiGenerateContent` WebSocket with valid VAD sensitivity enums, minimal setup retry, and automatic fallback to `gemini` Audio VAD.
+- **`gemini-live` (default)** — Source-locked `gemini-transcribe-live-1` Verbatim ASR over `BidiGenerateContent` WebSocket paired with Gemini translation (`START_SENSITIVITY_LOW`, minimal setup retry, automatic fallback to `gemini` Audio VAD). Best accuracy and prevents foreign-language drift in locked-language meetings.
+- `gemini-live-translate` — Optional experimental single-hop direct speech-to-translation over `BidiGenerateContent` WebSocket (`gemini-4-live-translate`). Auto-detects languages and may drift on quiet or noisy room audio; automatically cascades **`gemini-live-translate` → `gemini-live` → `gemini`** if unavailable.
 - `gemini` — Single-pass Gemini Audio transcription.
 - `groq` — `whisper-large-v3-turbo` with `no_speech_prob > 0.8` filtering.
 - `deepgram` — Deepgram Nova-3.
@@ -64,7 +64,7 @@ This document transfers full context from the Windows planning/implementation se
 |---|---|
 | `www/index.html`, `www/css/styles.css` | UI layout, standard & `Presentation view` styles, safe-area rules |
 | `www/js/core.js` | Paragraph grouping, `LocalAgreement-2`, custom vocabulary, `ModelHealthTracker`, Gemini SSE translation, multi-level Summary (`brief`/`standard`/`detailed` + map-reduce) |
-| `www/js/speech.js` | All 6 STT providers (`gemini-live-translate`, `gemini-live`, `gemini`, `groq`, `deepgram`, `soniox`) & cascading fallback |
+| `www/js/speech.js` | All 6 STT providers (`gemini-live`, `gemini-live-translate`, `gemini`, `groq`, `deepgram`, `soniox`) & cascading fallback |
 | `www/js/vad.js`, `www/js/audio-dsp.js`, `www/js/audio-worklet.js`, `www/js/audio-capture.js` | Voice-band SNR VAD, DSP filtering, STFT Wiener denoiser + spectral-flatness VAD, PCM noise-floor gate, resampling, iOS audio lifecycle |
 | `www/js/history.js`, `www/js/security.js` | IndexedDB `HistoryStore` and `EncryptedKeyStore` |
 | `www/js/native-bridge.js`, `www/js/renderer.js` | Capacitor/native bridge abstraction and UI controller |

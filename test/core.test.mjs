@@ -87,10 +87,10 @@ test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization',
   assert.equal(normalizeLanguageTag('zh-TW'), 'zh-TW');
   assert.equal(normalizeLanguageTag('', 'auto'), 'auto');
 
-  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live-translate', 'gemini-live', 'gemini', 'groq', 'deepgram', 'soniox']);
+  assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini-live-translate', 'gemini', 'groq', 'deepgram', 'soniox']);
 
   assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
-    source: 'auto', target: 'en', sttProvider: 'gemini-live-translate', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true, summaryLevel: 'standard',
+    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true, summaryLevel: 'standard',
   });
   const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed' });
   assert.deepEqual(valid, {
@@ -2095,9 +2095,9 @@ test('parseCustomVocabulary, valid Live enums, LocalAgreement-2, gemini-live-tra
   }
 });
 
-test('default setup cascades gemini-live-translate -> gemini-live and setLanguages performs a single reconnect', async () => {
+test('default setup uses gemini-live, explicit gemini-live-translate cascades to gemini-live, and setLanguages performs a single reconnect', async () => {
   const defaults = normalizeSettings({});
-  assert.equal(defaults.sttProvider, 'gemini-live-translate');
+  assert.equal(defaults.sttProvider, 'gemini-live');
   assert.equal(defaults.model, 'gemini-3.5-flash-lite');
   assert.equal(defaults.polishModel, 'gemini-3.8-flash');
   assert.equal(defaults.liveInterval, 1500);
@@ -2121,7 +2121,7 @@ test('default setup cascades gemini-live-translate -> gemini-live and setLanguag
     close() { this.readyState = 3; this.emit('close'); }
     terminate() { this.readyState = 3; this.emit('close'); }
   }
-  const fb = new SpeechSession({ source: 'ko', target: 'en' }, { gemini: 'gem-key' }, e => events.push(e), { WebSocketImpl: FallbackSocket });
+  const fb = new SpeechSession({ sttProvider: 'gemini-live-translate', source: 'ko', target: 'en' }, { gemini: 'gem-key' }, e => events.push(e), { WebSocketImpl: FallbackSocket });
   try {
     await fb.start(16000, 0);
     assert.equal(fb.provider(), 'gemini-live');
@@ -2142,15 +2142,40 @@ test('default setup cascades gemini-live-translate -> gemini-live and setLanguag
     close() { this.readyState = 3; this.emit('close'); }
     terminate() { this.readyState = 3; }
   }
-  const sw = new SpeechSession({ source: 'ko', target: 'en' }, { gemini: 'gem-key' }, () => {}, { WebSocketImpl: SwapSocket });
+  const lt = new SpeechSession({ sttProvider: 'gemini-live-translate', source: 'ko', target: 'en' }, { gemini: 'gem-key' }, () => {}, { WebSocketImpl: SwapSocket });
+  try {
+    await lt.start(16000, 0);
+    assert.equal(swapSockets.length, 1);
+    await lt.setLanguages('en', 'ko');
+    assert.equal(swapSockets.length, 2);
+    assert.equal(lt.settings.source, 'en');
+    assert.equal(lt.settings.target, 'ko');
+    assert.equal(swapSockets[1].sent[0].setup.generationConfig.translationConfig.targetLanguageCode, 'ko-KR');
+  } finally {
+    lt.dispose();
+  }
+
+  const liveSwapSockets = [];
+  class LiveSwapSocket extends EventEmitter {
+    constructor() { super(); this.readyState = 1; this.bufferedAmount = 0; this.sent = []; liveSwapSockets.push(this); queueMicrotask(() => this.emit('open')); }
+    send(payload) {
+      const msg = JSON.parse(payload);
+      this.sent.push(msg);
+      if (msg.setup) queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; }
+  }
+  const sw = new SpeechSession({ source: 'ko', target: 'en' }, { gemini: 'gem-key' }, () => {}, { WebSocketImpl: LiveSwapSocket });
   try {
     await sw.start(16000, 0);
-    assert.equal(swapSockets.length, 1);
+    assert.equal(sw.provider(), 'gemini-live');
+    assert.equal(liveSwapSockets.length, 1);
     await sw.setLanguages('en', 'ko');
-    assert.equal(swapSockets.length, 2);
+    assert.equal(liveSwapSockets.length, 2);
     assert.equal(sw.settings.source, 'en');
     assert.equal(sw.settings.target, 'ko');
-    assert.equal(swapSockets[1].sent[0].setup.generationConfig.translationConfig.targetLanguageCode, 'ko-KR');
+    assert.deepEqual(liveSwapSockets[1].sent[0].setup.inputAudioTranscription.languageCodes, ['en-US']);
   } finally {
     sw.dispose();
   }
@@ -2185,6 +2210,68 @@ test('filterTranscriptForSource strips Thai/Devanagari/foreign hallucinations wh
   const autoMode = filterTranscriptForSource('ที่ อบ อุ่นจัง', 'auto');
   assert.equal(autoMode.text, 'ที่ อบ อุ่นจัง');
   assert.equal(autoMode.contaminated, false);
+
+  // Real-world Scrum 261223 hallucinations: Japanese Kanji+Kana, Thai, Russian, Vietnamese, Spanish, Italian, Turkish.
+  const jaPure = filterTranscriptForSource('藤原君でおそらく20代の男性ストリートを歩きながらまあタバコだとかフードだとかキッチンからポーズレトロっぽいものが何ができるかっていう部分でございます。', 'ko');
+  assert.equal(jaPure.text, '');
+  assert.equal(jaPure.contaminated, true);
+
+  const jaMixed = filterTranscriptForSource('で、財務局は今1丁目が여 홍수 님과 도원 님한테 주신 내용인데 혹시 도원 님이 이거 공유할 만한 내용인지 확인해 주실 수 있나요?', 'ko');
+  assert.equal(jaMixed.contaminated, true);
+  assert.match(jaMixed.text, /홍수 님과 도원 님한테 주신 내용인데 혹시 도원 님이 이거 공유할 만한 내용인지 확인해 주실 수 있나요\?/);
+  assert.doesNotMatch(jaMixed.text, /財務局|丁目|で|は|が/);
+
+  const jaMixedHeavy = filterTranscriptForSource('で、財務局は今1丁目が여 홍수 님과 도원 님한테 주신 내용인데', 'ko');
+  assert.equal(jaMixedHeavy.text, '');
+  assert.equal(jaMixedHeavy.contaminated, true);
+
+  const thaiClause = filterTranscriptForSource('คือสะสม ไป เรื่อยๆ เพราะ ว่า제시가 묶여져 있어 가지고', 'ko');
+  assert.equal(thaiClause.text, '');
+  assert.equal(thaiClause.contaminated, true);
+
+  const ruMixed = filterTranscriptForSource('То есть ну да, действительно, 저희끼리 진행을 했던 거 같습니다.', 'ko');
+  assert.equal(ruMixed.text, '');
+  assert.equal(ruMixed.contaminated, true);
+
+  const viMixed = filterTranscriptForSource('Ừ tháng thì mình chỉ có một cái là xuất được không được và 모비스', 'ko');
+  assert.equal(viMixed.text, '');
+  assert.equal(viMixed.contaminated, true);
+
+  const esPure1 = filterTranscriptForSource('que tenemos nosotros.', 'ko');
+  assert.equal(esPure1.text, '');
+  assert.equal(esPure1.contaminated, true);
+
+  const esPure2 = filterTranscriptForSource('O sea, si uno lo piensa, ¿no?', 'ko');
+  assert.equal(esPure2.text, '');
+  assert.equal(esPure2.contaminated, true);
+
+  const esMixed = filterTranscriptForSource('que en términos de marketing, tenemos que entender 지금 A2G 내에서 요청이 온 게 있어요.', 'ko');
+  assert.equal(esMixed.text, '');
+  assert.equal(esMixed.contaminated, true);
+
+  const itMixed = filterTranscriptForSource('Guarda, insomma, 해시 코드로 값을 기준으로 정해져 있는 게 워낙 많을 거니까 각자 담당하시는 그 해시 코드를 보고', 'ko');
+  assert.equal(itMixed.contaminated, true);
+  assert.equal(itMixed.text, '해시 코드로 값을 기준으로 정해져 있는 게 워낙 많을 거니까 각자 담당하시는 그 해시 코드를 보고');
+
+  const itMixedHeavy = filterTranscriptForSource('Guarda, insomma, 해시 코드로 값을 기준으로', 'ko');
+  assert.equal(itMixedHeavy.text, '');
+  assert.equal(itMixedHeavy.contaminated, true);
+
+  const trMixed = filterTranscriptForSource('Evet, bismillah. Eee geçen güncellemeleri bir hızlı ne derler? the engineering team 원래 기술 지도를', 'ko');
+  assert.equal(trMixed.text, '');
+  assert.equal(trMixed.contaminated, true);
+
+  const trShort = filterTranscriptForSource('Evet, bismillah. the engineering team 원래 기술 지도를 정말 잘 만들어 주셨어요.', 'ko');
+  assert.equal(trShort.contaminated, true);
+  assert.equal(trShort.text, 'the engineering team 원래 기술 지도를 정말 잘 만들어 주셨어요.');
+
+  const techMix = filterTranscriptForSource('DCP debug stack으로 export하고 Linear에 TODO 남겨둘게요.', 'ko');
+  assert.equal(techMix.text, 'DCP debug stack으로 export하고 Linear에 TODO 남겨둘게요.');
+  assert.equal(techMix.contaminated, false);
+
+  const enwayWord = filterTranscriptForSource('enway', 'ko');
+  assert.equal(enwayWord.text, 'enway');
+  assert.equal(enwayWord.contaminated, false);
 });
 
 test('gemini-live-translate uses tiered source-locked setup and suppresses contaminated hallucinated turns', async () => {

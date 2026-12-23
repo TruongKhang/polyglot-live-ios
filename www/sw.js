@@ -1,4 +1,4 @@
-const CACHE_NAME = 'polyglot-live-ios-v2';
+const CACHE_NAME = 'polyglot-live-ios-v3';
 const APP_SHELL = [
   './',
   './index.html',

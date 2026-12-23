@@ -353,7 +353,7 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     const secretGeminiKey = 'AIzaSyTestWorkflowKey_987654321';
     await session.type('#gemini-key', secretGeminiKey);
     await session.click('#test-button');
-    await session.waitFor('/Gemini Live Translate \\(single-hop\\) is working\\./.test(document.getElementById("settings-status").textContent)');
+    await session.waitFor('/Gemini Live streaming \\+ Gemini translation are working\\./.test(document.getElementById("settings-status").textContent)');
     await session.click('#close-settings');
     await session.waitFor('document.getElementById("settings-dialog").open === false');
 

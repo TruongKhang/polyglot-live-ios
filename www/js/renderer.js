@@ -52,17 +52,17 @@ const NOISE_MODE_LABELS = {
 const STT_META = {
   'gemini-live': {
     title: 'Gemini Live Streaming',
-    detail: 'Free tier · real-time captions',
+    detail: 'Source-locked · real-time captions',
     short: 'Gemini Live',
     footer: 'Powered by Gemini Live + Gemini',
-    hint: 'Streams live audio over WebSocket (gemini-transcribe-live-1) using your same Gemini API key so words appear while you speak.',
+    hint: 'Source-locked Verbatim ASR (gemini-transcribe-live-1) paired with Gemini translation. Best accuracy and prevents foreign-language drift in locked-language meetings.',
   },
   'gemini-live-translate': {
     title: 'Gemini Live Translate',
-    detail: 'Single-hop · direct speech translation',
+    detail: 'Experimental · single-hop auto-detect',
     short: 'Gemini Live Translate',
     footer: 'Powered by Gemini Live Translate',
-    hint: 'Single-hop WebSocket audio-to-translation (gemini-4-live-translate). Skips the separate translation call for lower latency.',
+    hint: 'Experimental single-hop WebSocket audio-to-translation (gemini-4-live-translate). Auto-detects languages and may drift into unrelated languages on quiet or noisy room audio.',
   },
   gemini: {
     title: 'Gemini Audio STT',
@@ -269,7 +269,7 @@ function updateNoiseModeBadge() {
 
 function refreshConfig() {
   const ready = isConfigured();
-  const meta = STT_META[config.sttProvider] || STT_META['gemini-live-translate'];
+  const meta = STT_META[config.sttProvider] || STT_META['gemini-live'];
   $('connection-title').textContent = ready ? 'APIs connected' : 'Connect your APIs';
   $('connection-description').textContent = ready ? `${meta.short} configured` : meta.short;
   $('stt-summary-title').textContent = meta.title;
@@ -296,7 +296,7 @@ function setRecordUI(state) {
 
   const active = state === 'listening' || state === 'paused';
   const effective = active && activeProvider ? activeProvider : config?.sttProvider;
-  const meta = STT_META[effective] || STT_META['gemini-live-translate'];
+  const meta = STT_META[effective] || STT_META['gemini-live'];
   const busy = state === 'connecting' || state === 'stopping';
 
   $('end-button').hidden = !active;
@@ -629,8 +629,8 @@ api.onEvent(event => {
       setTranslationDOM(row.element, 'Translation unavailable', '');
     }
   } else if (event.type === 'connected') {
-    activeProvider = event.provider || config?.sttProvider || 'gemini-live-translate';
-    const meta = STT_META[activeProvider] || STT_META['gemini-live-translate'];
+    activeProvider = event.provider || config?.sttProvider || 'gemini-live';
+    const meta = STT_META[activeProvider] || STT_META['gemini-live'];
     const fallbackNote = config?.sttProvider && activeProvider !== config.sttProvider ? ' (fallback)' : '';
     $('footer-providers').textContent = `${meta.footer}${fallbackNote}`;
     if (recording) setRecordUI(paused ? 'paused' : 'listening');
@@ -674,7 +674,7 @@ api.onEvent(event => {
   } else if (event.type === 'stopped') {
     void cleanupAudio();
     activeProvider = null;
-    if (config) $('footer-providers').textContent = (STT_META[config.sttProvider] || STT_META['gemini-live-translate']).footer;
+    if (config) $('footer-providers').textContent = (STT_META[config.sttProvider] || STT_META['gemini-live']).footer;
     if (recording) {
       if (!paused) elapsed = nowElapsed();
       recording = false;
@@ -1327,7 +1327,7 @@ function syncSttProviderUI() {
   $('groq-key-wrap').hidden = provider !== 'groq';
   $('deepgram-key-wrap').hidden = provider !== 'deepgram';
   if ($('soniox-key-wrap')) $('soniox-key-wrap').hidden = provider !== 'soniox';
-  $('stt-provider-hint').textContent = (STT_META[provider] || STT_META['gemini-live-translate']).hint;
+  $('stt-provider-hint').textContent = (STT_META[provider] || STT_META['gemini-live']).hint;
 }
 
 function clearSecretInputs() {

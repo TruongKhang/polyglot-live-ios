@@ -11,8 +11,8 @@ const LANGUAGES = {
 };
 
 const STT_PROVIDERS = {
-  'gemini-live-translate': 'Gemini Live Translate (Recommended · fastest single-hop)',
-  'gemini-live': 'Gemini Live Streaming (Free tier · real-time while speaking)',
+  'gemini-live': 'Gemini Live Streaming (Recommended · source-locked real-time)',
+  'gemini-live-translate': 'Gemini Live Translate (Experimental · single-hop, auto-detects languages)',
   gemini: 'Gemini Audio (Free tier · pause-based single call)',
   groq: 'Groq Whisper (Free daily tier)',
   deepgram: 'Deepgram Nova-3 ($200 free credit)',
@@ -146,7 +146,7 @@ function filterNonSpeechTranscript(text = '') {
 }
 
 const SOURCE_SCRIPT_RULES = {
-  ko: { nativeRe: /\p{Script=Hangul}/u, allowedLetterRe: /^[\p{Script=Hangul}\p{Script=Han}\p{Script=Latin}]$/u, isLatinNative: false },
+  ko: { nativeRe: /\p{Script=Hangul}/u, allowedLetterRe: /^[\p{Script=Hangul}\p{Script=Latin}]$/u, isLatinNative: false },
   ja: { nativeRe: /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u, allowedLetterRe: /^[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Latin}]$/u, isLatinNative: false },
   zh: { nativeRe: /\p{Script=Han}/u, allowedLetterRe: /^[\p{Script=Han}\p{Script=Bopomofo}\p{Script=Latin}]$/u, isLatinNative: false },
   'zh-TW': { nativeRe: /\p{Script=Han}/u, allowedLetterRe: /^[\p{Script=Han}\p{Script=Bopomofo}\p{Script=Latin}]$/u, isLatinNative: false },
@@ -183,11 +183,40 @@ const SOURCE_SCRIPT_RULES = {
 };
 
 const LATIN_DIACRITIC_RE = /[¿¡À-ÖØ-öø-ÿĀ-žḀ-ỿ]/;
-const FOREIGN_LATIN_STOPWORDS = new Set([
-  'attends', 'merci', 'bonjour', 'bonsoir', 'salut', 'gracias', 'acuerdo',
-  'buenos', 'buenas', 'señor', 'señora', 'porque', 'también', 'estoy',
-  'estamos', 'danke', 'bitte', 'obrigado', 'obrigada', 'ciao', 'prego',
+const FOREIGN_LATIN_STRONG = new Set([
+  // French
+  'attends', 'merci', 'bonjour', 'bonsoir', 'salut', 'voila', 'voilà', 'alors', 'donc',
+  'avec', 'très', 'toujours', 'jamais', 'vraiment', 'pourquoi', 'parce', 'sommes',
+  'vous', 'nous', 'cette', 'chez',
+  // Spanish
+  'gracias', 'acuerdo', 'buenos', 'buenas', 'señor', 'señora', 'porque', 'también',
+  'estoy', 'estamos', 'pues', 'bueno', 'tenemos', 'nosotros', 'entender', 'entonces',
+  'piensa', 'siempre', 'verdad', 'ahora', 'donde', 'cuando', 'quien', 'tengo', 'tiene',
+  'hacer', 'puede',
+  // Italian
+  'ciao', 'prego', 'grazie', 'guarda', 'insomma', 'allora', 'quindi', 'perché', 'perche',
+  'cioè', 'diciamo', 'praticamente', 'niente', 'sempre', 'questo', 'questa', 'siamo',
+  'anche', 'molto', 'così',
+  // German
+  'danke', 'bitte', 'genau', 'natürlich', 'eigentlich', 'vielleicht', 'nicht', 'auch',
+  'aber', 'oder', 'wenn', 'weil', 'dass', 'jetzt', 'schon', 'sehr', 'wieder', 'machen',
+  'kann', 'habe', 'haben', 'sind', 'wird',
+  // Portuguese
+  'obrigado', 'obrigada', 'então', 'muito', 'tudo', 'você', 'vocês', 'fazer', 'coisa',
+  // Turkish
+  'evet', 'hayır', 'bismillah', 'derler', 'şimdi', 'böyle', 'şöyle', 'için', 'fakat',
+  'çünkü', 'zaten', 'aslında', 'tamam', 'lütfen', 'teşekkür', 'merhaba', 'nasıl',
+  'neden', 'biraz', 'daha', 'oldu', 'olur',
 ]);
+const FOREIGN_LATIN_HELPER = new Set([
+  'que', 'del', 'pero', 'para', 'como', 'esto', 'esta', 'nivel', 'parte', 'impositiva',
+  'uno', 'sea', 'sono', 'ecco', 'mais', 'dans', 'peut', 'faire', 'aqui', 'agora',
+  'pode', 'isso', 'essa', 'esse', 'yani', 'bir', 'ne',
+]);
+
+function normalizeLatinWord(token = '') {
+  return String(token || '').toLowerCase().replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '');
+}
 
 function filterTranscriptForSource(text = '', sourceLang = 'auto') {
   const base = filterNonSpeechTranscript(text);
@@ -196,31 +225,82 @@ function filterTranscriptForSource(text = '', sourceLang = 'auto') {
   if (!rule) return { text: base, contaminated: false };
 
   const tokens = base.split(/\s+/).filter(Boolean);
+  const meta = tokens.map(token => {
+    const letters = token.match(/\p{L}/gu) || [];
+    let scriptForeign = false;
+    let hasLatin = false;
+    let hasNonLatinAllowed = false;
+    for (const ch of letters) {
+      if (!rule.allowedLetterRe.test(ch)) {
+        scriptForeign = true;
+        break;
+      }
+      if (/\p{Script=Latin}/u.test(ch)) hasLatin = true;
+      else hasNonLatinAllowed = true;
+    }
+    const diacriticForeign = !scriptForeign && !rule.isLatinNative && LATIN_DIACRITIC_RE.test(token);
+    return {
+      token,
+      lettersCount: letters.length,
+      scriptForeign,
+      diacriticForeign,
+      isPureLatinOrPunct: !scriptForeign && !hasNonLatinAllowed && (hasLatin || letters.length === 0),
+      hasLatin,
+      flagged: scriptForeign || diacriticForeign,
+    };
+  });
+
+  if (!rule.isLatinNative) {
+    let run = [];
+    const flushRun = () => {
+      if (run.length === 0) return;
+      let diacriticCount = 0;
+      let strongCount = 0;
+      let helperCount = 0;
+      let wordCount = 0;
+      for (const item of run) {
+        if (item.diacriticForeign) diacriticCount++;
+        const word = normalizeLatinWord(item.token);
+        if (!word) continue;
+        wordCount++;
+        if (FOREIGN_LATIN_STRONG.has(word)) strongCount++;
+        else if (FOREIGN_LATIN_HELPER.has(word)) helperCount++;
+      }
+      const isForeignRun = diacriticCount >= 1
+        || strongCount >= 2
+        || (strongCount >= 1 && (helperCount >= 1 || wordCount === 1))
+        || helperCount >= 3;
+      if (isForeignRun) {
+        for (const item of run) item.flagged = true;
+      }
+      run = [];
+    };
+
+    for (const item of meta) {
+      if (item.isPureLatinOrPunct && (item.hasLatin || run.length > 0)) {
+        run.push(item);
+        if (/[.?!]["'”’)\]]*$/.test(item.token)) {
+          flushRun();
+        }
+      } else {
+        flushRun();
+      }
+    }
+    flushRun();
+  }
+
   const kept = [];
   let totalLetters = 0;
   let foreignLetters = 0;
   let foreignTokens = 0;
 
-  for (const token of tokens) {
-    const letters = token.match(/\p{L}/gu) || [];
-    totalLetters += letters.length;
-    let isForeign = false;
-
-    for (const ch of letters) {
-      if (!rule.allowedLetterRe.test(ch)) {
-        isForeign = true;
-        break;
-      }
-    }
-    if (!isForeign && !rule.isLatinNative && LATIN_DIACRITIC_RE.test(token)) {
-      isForeign = true;
-    }
-
-    if (isForeign) {
+  for (const item of meta) {
+    totalLetters += item.lettersCount;
+    if (item.flagged) {
       foreignTokens++;
-      foreignLetters += Math.max(1, letters.length);
+      foreignLetters += Math.max(1, item.lettersCount);
     } else {
-      kept.push(token);
+      kept.push(item.token);
     }
   }
 
@@ -236,7 +316,7 @@ function filterTranscriptForSource(text = '', sourceLang = 'auto') {
   if (!rule.isLatinNative && !rule.nativeRe.test(cleaned)) {
     const words = cleaned.toLowerCase().split(/[\s,.!?~…\-–—'"“”‘’()]+/).filter(Boolean);
     const hasTripleRepeat = words.length >= 3 && words.every(w => w === words[0]);
-    const hasForeignStopword = words.some(w => FOREIGN_LATIN_STOPWORDS.has(w));
+    const hasForeignStopword = words.some(w => FOREIGN_LATIN_STRONG.has(w));
     if (hasTripleRepeat || hasForeignStopword) {
       return { text: '', contaminated: true };
     }
@@ -475,7 +555,7 @@ function normalizeSettings(input = {}) {
   return {
     source: input.source === 'auto' || Object.hasOwn(LANGUAGES, input.source) ? input.source : 'auto',
     target: Object.hasOwn(LANGUAGES, input.target) ? input.target : 'en',
-    sttProvider: Object.hasOwn(STT_PROVIDERS, input.sttProvider) ? input.sttProvider : 'gemini-live-translate',
+    sttProvider: Object.hasOwn(STT_PROVIDERS, input.sttProvider) ? input.sttProvider : 'gemini-live',
     model: /^gemini-[a-z0-9.-]{1,80}$/.test(input.model || '') ? input.model : DEFAULT_GEMINI_MODEL,
     polishModel,
     liveInterval: [0, 1000, 1500, 1800, 3000, 5000].includes(Number(input.liveInterval)) ? Number(input.liveInterval) : 1500,
