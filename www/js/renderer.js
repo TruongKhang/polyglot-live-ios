@@ -46,6 +46,7 @@ const languageNames = new Intl.DisplayNames(['en'], { type: 'language' });
 
 const NOISE_MODE_LABELS = {
   'voice-focus': 'Voice focus active',
+  'far-field': 'Far-field boost active',
   'raw-dialogue': 'Raw studio mode',
 };
 
@@ -260,11 +261,18 @@ function showView(view) {
 }
 
 function updateNoiseModeBadge() {
-  const mode = config?.noiseMode === 'raw-dialogue' ? 'raw-dialogue' : 'voice-focus';
+  const mode = (config?.noiseMode === 'raw-dialogue' || config?.noiseMode === 'far-field')
+    ? config.noiseMode
+    : 'voice-focus';
   const summary = $('noise-mode-summary');
   const badge = $('noise-mode-badge');
+  const quickSelect = $('quick-noise-mode');
   if (summary) summary.textContent = NOISE_MODE_LABELS[mode];
-  if (badge) badge.classList.toggle('raw', mode === 'raw-dialogue');
+  if (badge) {
+    badge.classList.toggle('raw', mode === 'raw-dialogue');
+    badge.classList.toggle('far-field', mode === 'far-field');
+  }
+  if (quickSelect && quickSelect.value !== mode) quickSelect.value = mode;
 }
 
 function refreshConfig() {
@@ -1541,6 +1549,32 @@ $('microphone').addEventListener('change', async () => {
   await stopListening();
   await startListening();
   if (wasPaused && recording) await pauseListening();
+});
+
+$('quick-noise-mode')?.addEventListener('change', async event => {
+  const nextMode = event.target.value || 'voice-focus';
+  try {
+    config = await api.setNoiseMode(nextMode);
+    refreshConfig();
+    if ($('noise-mode')) $('noise-mode').value = config.noiseMode;
+    capture.setNoiseMode(config.noiseMode);
+    if (recording) {
+      toast(
+        config.noiseMode === 'far-field'
+          ? 'Room / Far-field boost active · restart listening for full mic preset'
+          : `${NOISE_MODE_LABELS[config.noiseMode] || 'Audio mode updated'} · restart listening for full mic preset`,
+      );
+    } else {
+      toast(
+        config.noiseMode === 'far-field'
+          ? 'Switched to Room / Far-field mode'
+          : `Switched to ${NOISE_MODE_LABELS[config.noiseMode] || config.noiseMode}`,
+      );
+    }
+  } catch (error) {
+    updateNoiseModeBadge();
+    toast(error.message || 'Could not update audio mode.', true);
+  }
 });
 
 $('end-button').addEventListener('click', () => { void endConversation(); });

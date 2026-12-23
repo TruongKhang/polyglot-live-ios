@@ -1072,10 +1072,10 @@ class SpeechSession {
           activityHandling: 'NO_INTERRUPTION',
           automaticActivityDetection: {
             disabled: false,
-            startOfSpeechSensitivity: this.settings.noiseMode === 'raw-dialogue' ? 'START_SENSITIVITY_HIGH' : 'START_SENSITIVITY_LOW',
+            startOfSpeechSensitivity: this.settings.noiseMode === 'voice-focus' ? 'START_SENSITIVITY_LOW' : 'START_SENSITIVITY_HIGH',
             endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-            prefixPaddingMs: 300,
-            silenceDurationMs: 650,
+            prefixPaddingMs: this.settings.noiseMode === 'far-field' ? 350 : 300,
+            silenceDurationMs: this.settings.noiseMode === 'far-field' ? 750 : 650,
           },
         };
       }
@@ -1107,10 +1107,10 @@ class SpeechSession {
           activityHandling: 'NO_INTERRUPTION',
           automaticActivityDetection: {
             disabled: false,
-            startOfSpeechSensitivity: this.settings.noiseMode === 'raw-dialogue' ? 'START_SENSITIVITY_HIGH' : 'START_SENSITIVITY_LOW',
+            startOfSpeechSensitivity: this.settings.noiseMode === 'voice-focus' ? 'START_SENSITIVITY_LOW' : 'START_SENSITIVITY_HIGH',
             endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-            prefixPaddingMs: 300,
-            silenceDurationMs: 650,
+            prefixPaddingMs: this.settings.noiseMode === 'far-field' ? 350 : 300,
+            silenceDurationMs: this.settings.noiseMode === 'far-field' ? 750 : 650,
           },
         },
       },

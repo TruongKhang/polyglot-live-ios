@@ -439,3 +439,197 @@ test('VadSegmenter rejects steady bass/music hum and detects foreground voice mi
   for (let i = 0; i < 6; i++) fixedVad.push(pcmBlock(64, 0));
   assert.equal(fixedUtterances.length, 1, 'fixedSpeechThreshold should still trigger on broadband RMS');
 });
+
+function loadWavFixture(relPath) {
+  const buf = fs.readFileSync(path.resolve(import.meta.dirname, relPath));
+  assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(buf.toString('ascii', 8, 12), 'WAVE');
+  const sr = buf.readUInt32LE(24);
+  const dataOffset = 44;
+  const dataLen = buf.readUInt32LE(40);
+  const sampleCount = Math.floor(dataLen / 2);
+  const samples = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    samples[i] = buf.readInt16LE(dataOffset + i * 2) / 32768;
+  }
+  return { sampleRate: sr, samples };
+}
+
+function runCoreOnFloat32(noiseMode, inputSamples, sr = 16000) {
+  const core = new PcmGateCore({ sampleRate: sr, noiseMode });
+  const blockSize = 1024;
+  const chunks = [];
+  let total = 0;
+  for (let offset = 0; offset < inputSamples.length; offset += blockSize) {
+    const end = Math.min(inputSamples.length, offset + blockSize);
+    const out = core.process(inputSamples.subarray(offset, end));
+    for (const pkt of out) {
+      if (!pkt.audio) continue;
+      const arr = new Int16Array(pkt.audio);
+      chunks.push(arr);
+      total += arr.length;
+    }
+  }
+  const flushed = core.flush();
+  if (flushed?.audio) {
+    const arr = new Int16Array(flushed.audio);
+    chunks.push(arr);
+    total += arr.length;
+  }
+  const merged = new Int16Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    merged.set(c, pos);
+    pos += c.length;
+  }
+  return { pcm: merged, core };
+}
+
+function int16SliceRms(samples, startSec, endSec, sr = 16000) {
+  const s0 = Math.max(0, Math.floor(startSec * sr));
+  const s1 = Math.min(samples.length, Math.floor(endSec * sr));
+  let e = 0;
+  for (let i = s0; i < s1; i++) {
+    const n = samples[i] / 32768;
+    e += n * n;
+  }
+  return s1 > s0 ? Math.sqrt(e / (s1 - s0)) : 0;
+}
+
+function int16ToUint8(samples) {
+  const bytes = new Uint8Array(samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < samples.length; i++) view.setInt16(i * 2, samples[i], true);
+  return bytes;
+}
+
+test('PolyglotAudioDSP far-field disables noiseSuppression and builds presence-boosted chain without compressor', () => {
+  const constraints = PolyglotAudioDSP.getMediaConstraints('default', 'far-field');
+  assert.equal(constraints.noiseSuppression, false);
+  assert.equal(constraints.echoCancellation, false);
+  assert.equal(constraints.autoGainControl, true);
+
+  const created = [];
+  const mockCtx = {
+    createBiquadFilter: () => {
+      const node = { kind: 'biquad', type: '', frequency: { value: 0 }, Q: { value: 0 }, gain: { value: 0 }, connect() {}, disconnect() {} };
+      created.push(node);
+      return node;
+    },
+    createDynamicsCompressor: () => { throw new Error('far-field must not insert DynamicsCompressor before worklet AGC'); },
+  };
+  const src = { connect() {}, disconnect() {} };
+  const chain = PolyglotAudioDSP.createVoiceChain(mockCtx, src, 'far-field');
+  assert.equal(created.length, 3);
+  assert.equal(created[0].type, 'highpass');
+  assert.equal(created[0].frequency.value, 110);
+  assert.equal(created[1].type, 'peaking');
+  assert.equal(created[1].frequency.value, 2600);
+  assert.equal(created[1].gain.value, 4.5);
+  assert.equal(created[2].type, 'lowpass');
+  assert.equal(created[2].frequency.value, 7200);
+  assert.equal(chain.outputNode, created[2]);
+});
+
+test('far-field mode boosts real Scrum 261223 speech (natural -45 dBFS & extreme -18 dB) and triggers VadSegmenter', () => {
+  const meta = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, 'fixtures/scrum-261223-farfield.json'), 'utf8'));
+  const { sampleRate: sr, samples } = loadWavFixture('fixtures/scrum-261223-farfield.wav');
+  assert.equal(sr, 16000);
+  const [sil0, sil1] = meta.silenceRangeSec;
+  const [sp0, sp1] = meta.speechRangeSec;
+
+  // 1. Natural unattenuated real Scrum 261223 office recording (~0.00563 RMS / -45 dBFS).
+  const vfNat = runCoreOnFloat32('voice-focus', samples, sr);
+  const rawNat = runCoreOnFloat32('raw-dialogue', samples, sr);
+  const ffNat = runCoreOnFloat32('far-field', samples, sr);
+  const vfNatRms = int16SliceRms(vfNat.pcm, sp0, sp1, sr);
+  const rawNatRms = int16SliceRms(rawNat.pcm, sp0, sp1, sr);
+  const ffNatRms = int16SliceRms(ffNat.pcm, sp0, sp1, sr);
+  const ffNatSilRms = int16SliceRms(ffNat.pcm, sil0, sil1, sr);
+
+  assert.ok(ffNatRms >= 0.04, `expected natural far-field speech RMS >= 0.04, got ${ffNatRms.toFixed(5)}`);
+  assert.ok(ffNatRms >= rawNatRms * 5.0, `expected natural far-field >= raw*5.0 (+14 dB), got ff=${ffNatRms.toFixed(5)} raw=${rawNatRms.toFixed(5)}`);
+  assert.ok(ffNatRms >= vfNatRms * 8.0, `expected natural far-field >= voice-focus*8.0 (+18 dB), got ff=${ffNatRms.toFixed(5)} vf=${vfNatRms.toFixed(5)}`);
+  assert.ok(ffNatSilRms < 0.003, `expected preceding 2s office silence < 0.003, got ${ffNatSilRms.toFixed(5)}`);
+
+  const utterances = [];
+  const vad = new VadSegmenter({ sampleRate: sr, onUtterance: u => utterances.push(u) });
+  const pcmBytes = int16ToUint8(ffNat.pcm);
+  for (let offset = 0; offset < pcmBytes.byteLength; offset += 2048) {
+    vad.push(pcmBytes.subarray(offset, Math.min(pcmBytes.byteLength, offset + 2048)));
+  }
+  vad.flush();
+  assert.ok(utterances.length >= 1, `expected far-field output to trigger VadSegmenter, got ${utterances.length} utterances`);
+
+  // 2. Extreme -18 dB attenuation (~0.00070 RMS / -63 dBFS) still beats raw (+10 dB) and voice-focus (+12 dB).
+  const attenuated = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i++) attenuated[i] = samples[i] * 0.125;
+
+  const vfAtt = runCoreOnFloat32('voice-focus', attenuated, sr);
+  const rawAtt = runCoreOnFloat32('raw-dialogue', attenuated, sr);
+  const ffAtt = runCoreOnFloat32('far-field', attenuated, sr);
+  const vfAttRms = int16SliceRms(vfAtt.pcm, sp0, sp1, sr);
+  const rawAttRms = int16SliceRms(rawAtt.pcm, sp0, sp1, sr);
+  const ffAttRms = int16SliceRms(ffAtt.pcm, sp0, sp1, sr);
+
+  assert.ok(ffAttRms >= rawAttRms * 3.2, `expected -18 dB far-field >= raw*3.2 (+10 dB), got ff=${ffAttRms.toFixed(5)} raw=${rawAttRms.toFixed(5)}`);
+  assert.ok(ffAttRms >= vfAttRms * 4.0, `expected -18 dB far-field >= voice-focus*4.0 (+12 dB), got ff=${ffAttRms.toFixed(5)} vf=${vfAttRms.toFixed(5)}`);
+});
+
+test('far-field mode avoids noise pumping on real Scrum 261223 office silence and HVAC hum', () => {
+  const meta = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, 'fixtures/scrum-261223-farfield.json'), 'utf8'));
+  const { sampleRate: sr, samples } = loadWavFixture('fixtures/scrum-261223-farfield.wav');
+
+  const silLen = Math.floor((meta.silenceRangeSec[1] - meta.silenceRangeSec[0]) * sr);
+  const realSilence = new Float32Array(silLen * 3);
+  for (let r = 0; r < 3; r++) realSilence.set(samples.subarray(0, silLen), r * silLen);
+
+  const silOut = runCoreOnFloat32('far-field', realSilence, sr);
+  const inSilRms = meta.silenceRms;
+  const outSilRms = int16SliceRms(silOut.pcm, 0.5, 5.5, sr);
+  assert.ok(outSilRms < 0.003, `expected room silence RMS < 0.003, got ${outSilRms.toFixed(5)}`);
+  assert.ok(outSilRms / inSilRms < 1.2, `expected silence ratio < 1.2 (strictly no noise pumping), got ${(outSilRms / inSilRms).toFixed(3)}`);
+
+  const silUtterances = [];
+  const silVad = new VadSegmenter({ sampleRate: sr, onUtterance: u => silUtterances.push(u) });
+  const silBytes = int16ToUint8(silOut.pcm);
+  for (let offset = 0; offset < silBytes.byteLength; offset += 2048) {
+    silVad.push(silBytes.subarray(offset, Math.min(silBytes.byteLength, offset + 2048)));
+  }
+  silVad.flush();
+  assert.equal(silUtterances.length, 0, 'pure real office silence must produce 0 false utterances');
+
+  const hum = new Float32Array(sr * 4);
+  for (let i = 0; i < hum.length; i++) {
+    const t = i / sr;
+    hum[i] = 0.05 * Math.sin(2 * Math.PI * 80 * t) + 0.05 * Math.sin(2 * Math.PI * 200 * t);
+  }
+  const humOut = runCoreOnFloat32('far-field', hum, sr);
+  const humUtterances = [];
+  const humVad = new VadSegmenter({ sampleRate: sr, onUtterance: u => humUtterances.push(u) });
+  const humBytes = int16ToUint8(humOut.pcm);
+  for (let offset = 0; offset < humBytes.byteLength; offset += 2048) {
+    humVad.push(humBytes.subarray(offset, Math.min(humBytes.byteLength, offset + 2048)));
+  }
+  humVad.flush();
+  assert.equal(humUtterances.length, 0, 'steady HVAC hum must produce 0 false utterances');
+});
+
+test('far-field mode soft-limits and ducks gain rapidly on sudden close-speaker burst after distant speech', () => {
+  const { sampleRate: sr, samples } = loadWavFixture('fixtures/scrum-261223-farfield.wav');
+  const burstLen = Math.round(sr * 0.5);
+  const combined = new Float32Array(samples.length + burstLen);
+  for (let i = 0; i < samples.length; i++) combined[i] = samples[i] * 0.125;
+  for (let i = 0; i < burstLen; i++) {
+    combined[samples.length + i] = 0.8 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+  }
+
+  const { pcm, core } = runCoreOnFloat32('far-field', combined, sr);
+  let maxAbs = 0;
+  for (let i = samples.length; i < pcm.length; i++) {
+    const a = Math.abs(pcm[i]);
+    if (a > maxAbs) maxAbs = a;
+  }
+  assert.ok(maxAbs < 32600, `expected soft limiter to prevent clipping (<32600), got maxAbs=${maxAbs}`);
+  assert.ok(core.ffAgcGain < 1.5, `expected AGC gain to duck <1.5 after close-speaker burst, got ${core.ffAgcGain.toFixed(3)}`);
+});

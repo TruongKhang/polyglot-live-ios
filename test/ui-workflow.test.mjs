@@ -635,6 +635,17 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     assert.equal(await session.eval('document.getElementById("script-line-count").textContent.includes("paragraph")'), true);
     assert.equal(await session.eval('document.querySelectorAll("#summary-script-list .copy-paragraph-btn").length >= 2'), true);
 
+    // 12. Quick listening-range selector switches to far-field, updates badge, and syncs settings dialog.
+    await session.click('#nav-live');
+    await session.waitFor('!document.getElementById("live-view").hidden');
+    await session.select('#quick-noise-mode', 'far-field');
+    await session.waitFor('document.getElementById("noise-mode-summary").textContent === "Far-field boost active" && document.getElementById("noise-mode-badge").classList.contains("far-field")');
+    await session.click('#connection-button');
+    await session.waitFor('document.getElementById("settings-dialog").open === true');
+    assert.equal(await session.eval('document.getElementById("noise-mode").value'), 'far-field');
+    await session.click('#close-settings');
+    await session.waitFor('document.getElementById("settings-dialog").open === false');
+
     assert.deepEqual(session.consoleErrors, []);
     assert.deepEqual(session.pageErrors, []);
   } finally {

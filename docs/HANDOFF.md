@@ -33,12 +33,13 @@ This document transfers full context from the Windows planning/implementation se
 - Scrollable sidebar and clickable top-right `#connection-badge` pill shortcut to Connection settings (with `remember-keys` defaulted to `true` on fresh installs).
 
 ### Audio Processing Pipeline
-- `voice-focus` (default) vs `raw-dialogue` modes.
+- `voice-focus` (default), `far-field` (**Room / Far-field boost**), and `raw-dialogue` modes (with quick **Listening range** sidebar selector).
 - Pure-JS **256-pt STFT Decision-Directed Wiener denoiser + Spectral-Flatness VAD** in `www/js/audio-worklet.js` (zero external dependencies, strict CSP).
+- `far-field` mode adds **Voice-Aware Adaptive AGC** (up to +21.6 dB lift, noise-aware cap, silence gain capped `<= 1.0`) + **tanh soft limiter** (`-1.4 dBFS` knee) + Gemini Live `START_SENSITIVITY_HIGH` (`prefixPaddingMs: 350`, `silenceDurationMs: 750`).
 - 4th-order Butterworth voice-band SNR VAD (`VadSegmenter`).
 - Noise-floor soft gating (`PcmGateCore`), hardware sample-rate resampling to `16000` Hz, and non-speech/music hallucination filtering.
 - iOS `AudioContext` gesture unlock + interruption/route-change recovery.
-- Native `AVAudioSession` configured in Swift with `.playAndRecord`, mode `.measurement`, and `[.defaultToSpeaker, .allowBluetooth, .mixWithOthers]`.
+- Native `AVAudioSession` configured in Swift with `.playAndRecord`, `[.defaultToSpeaker, .allowBluetooth, .mixWithOthers]`, `.measurement` mode for near/studio modes, and `.videoRecording` mode + `setInputGain(1.0)` + `.omnidirectional` polar pattern selection for `far-field` mode.
 
 ### Conversation Workflow, Multi-Level Summaries, History, Export & Security
 - Manual `Start listening` (no auto-start on launch).

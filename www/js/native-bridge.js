@@ -900,6 +900,14 @@ export function createPolyglotBridge(options = {}) {
       return { source: settings.source, target: settings.target };
     },
 
+    async setNoiseMode(mode) {
+      await ensureInitialized();
+      if (!['voice-focus', 'far-field', 'raw-dialogue'].includes(mode)) throw new Error('Invalid audio mode.');
+      settings.noiseMode = mode;
+      persistNonSecretSettings();
+      return publicSettings();
+    },
+
     async retry(id) {
       await ensureInitialized();
       if (!keys.gemini) throw new Error('Add your Gemini API key in Connection settings.');

@@ -165,7 +165,7 @@ export class AudioCapture {
 
   async start({ deviceId = 'default', noiseMode = 'voice-focus', onBeforeStart } = {}) {
     await this.cleanup();
-    this.noiseMode = noiseMode === 'raw-dialogue' ? 'raw-dialogue' : 'voice-focus';
+    this.noiseMode = (noiseMode === 'raw-dialogue' || noiseMode === 'far-field') ? noiseMode : 'voice-focus';
 
     // Synchronously instantiate & resume AudioContext inside user-gesture call stack
     const { ctx, resumePromise } = this.createAudioContextSync();
@@ -280,6 +280,16 @@ export class AudioCapture {
 
   setPaused(nextPaused) {
     this.paused = Boolean(nextPaused);
+  }
+
+  setNoiseMode(rawMode) {
+    const nextMode = (rawMode === 'raw-dialogue' || rawMode === 'far-field') ? rawMode : 'voice-focus';
+    this.noiseMode = nextMode;
+    if (this.worklet) {
+      this.worklet.port.postMessage({ type: 'config', noiseMode: nextMode });
+    } else if (this.gateCore && typeof this.gateCore.setNoiseMode === 'function') {
+      this.gateCore.setNoiseMode(nextMode);
+    }
   }
 
   async resumeContextIfNeeded() {

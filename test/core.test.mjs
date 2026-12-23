@@ -2036,6 +2036,14 @@ test('parseCustomVocabulary, valid Live enums, LocalAgreement-2, gemini-live-tra
   assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
   live.dispose();
 
+  assert.equal(normalizeSettings({ noiseMode: 'far-field' }).noiseMode, 'far-field');
+  const ffLive = new SpeechSession({ sttProvider: 'gemini-live', source: 'ko', target: 'en', noiseMode: 'far-field' }, { gemini: 'gem-key' }, () => {});
+  const ffVad = ffLive.buildGeminiLiveSetup(false).setup.realtimeInputConfig.automaticActivityDetection;
+  assert.equal(ffVad.startOfSpeechSensitivity, 'START_SENSITIVITY_HIGH');
+  assert.equal(ffVad.prefixPaddingMs, 350);
+  assert.equal(ffVad.silenceDurationMs, 750);
+  ffLive.dispose();
+
   assert.equal(computeStablePrefix('I went to the park yesterday', 'I went to the park today', 2), 'I went to');
   assert.equal(computeStablePrefix('今日は晴れです', '今日は晴れでした', 2), '今日は晴');
 

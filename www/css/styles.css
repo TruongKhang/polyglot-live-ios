@@ -316,6 +316,12 @@ select, input {
   color: #6e766b;
 }
 
+.noise-mode-badge.far-field {
+  background: #e8f2f4;
+  border-color: #cfe2e6;
+  color: #275c68;
+}
+
 .noise-mode-dot {
   width: 5px;
   height: 5px;
@@ -326,6 +332,14 @@ select, input {
 
 .noise-mode-badge.raw .noise-mode-dot {
   background: #9aa396;
+}
+
+.noise-mode-badge.far-field .noise-mode-dot {
+  background: #2d7d8f;
+}
+
+.field-label-spaced {
+  margin-top: 12px;
 }
 
 .side-note {

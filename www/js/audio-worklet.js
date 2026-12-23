@@ -105,6 +105,13 @@ function stepBiquad(f, x) {
   return y;
 }
 
+function softLimit(x) {
+  const ax = Math.abs(x);
+  if (ax <= 0.85) return x;
+  const limited = 0.85 + 0.13 * Math.tanh((ax - 0.85) / 0.13);
+  return x < 0 ? -limited : limited;
+}
+
 class PcmGateCore {
   constructor(options = {}) {
     this.buffer = new Int16Array(1024);
@@ -112,7 +119,8 @@ class PcmGateCore {
     this.noiseMode = options.noiseMode || 'passthrough';
     this.sr = typeof options.sampleRate === 'number' && options.sampleRate > 0 ? options.sampleRate : 16000;
     this.onPacket = typeof options.onPacket === 'function' ? options.onPacket : null;
-    this.initVoiceGate();
+    if (this.noiseMode === 'far-field') this.initFarField();
+    else this.initVoiceGate();
   }
 
   emitPacket(msg, packetsOut) {
@@ -121,9 +129,11 @@ class PcmGateCore {
   }
 
   setNoiseMode(rawMode) {
-    const nextMode = rawMode === 'raw-dialogue' ? 'raw-dialogue' : 'voice-focus';
+    const nextMode = (rawMode === 'raw-dialogue' || rawMode === 'far-field') ? rawMode : 'voice-focus';
     if (nextMode === 'voice-focus' && this.noiseMode !== 'voice-focus') {
       this.initVoiceGate();
+    } else if (nextMode === 'far-field' && this.noiseMode !== 'far-field') {
+      this.initFarField();
     }
     this.noiseMode = nextMode;
   }
@@ -184,6 +194,165 @@ class PcmGateCore {
       else this.binFloor[k] = 0.38;
       this.noisePsd[k] = 1e-6;
     }
+  }
+
+  initFarField() {
+    this.initVoiceGate();
+    const sr = this.sr;
+    const binHz = sr / FFT_SIZE;
+    for (let k = 0; k <= FFT_HALF; k++) {
+      const hz = k * binHz;
+      if (hz < 150) this.binFloor[k] = 0.30;
+      else if (hz >= 300 && hz <= 3400) this.binFloor[k] = 0.72;
+      else this.binFloor[k] = 0.55;
+      this.noisePsd[k] = 1e-7;
+    }
+    this.ffVoiceNoiseFloor = 0.0010;
+    this.ffMinFloor = 0.00015;
+    this.ffMaxFloor = 0.03;
+    this.ffMinSpeechRms = 0.0006;
+    this.ffLastBandSnr = 0;
+    this.ffLastFlatness = 1;
+    this.ffSpeechStreak = 0;
+    this.ffHangSamples = Math.round(0.45 * sr);
+    this.ffHangRemaining = 0;
+    this.ffWindowSamples = Math.round(0.5 * sr);
+    this.ffWindowAccum = 0;
+    this.ffWindowValues = [];
+    this.ffTargetRms = 0.14;
+    this.ffMinGain = 0.5;
+    this.ffMaxGain = 12.0;
+    this.ffAgcGain = 1.0;
+    this.ffCurrentGain = 1.0;
+    this.ffTargetOutGain = 1.0;
+    this.ffAgcDuckAlpha = 1 - Math.exp(-1 / (0.015 * sr));
+    this.ffAgcLiftAlpha = 1 - Math.exp(-1 / (0.120 * sr));
+    this.ffAgcRelaxAlpha = 1 - Math.exp(-1 / (1.500 * sr));
+    this.ffOutAttackAlpha = 1 - Math.exp(-1 / (0.004 * sr));
+    this.ffOutReleaseAlpha = 1 - Math.exp(-1 / (0.040 * sr));
+  }
+
+  processFarFieldSlice(channel, start, end, packetsOut) {
+    const len = end - start;
+    if (len <= 0) return 0;
+
+    let rawEnergy = 0;
+    let voiceEnergy = 0;
+    for (let i = start; i < end; i++) {
+      const sample = Math.max(-1, Math.min(1, channel[i]));
+      rawEnergy += sample * sample;
+      const v = stepBiquad(this.lp, stepBiquad(this.hp2, stepBiquad(this.hp1, sample)));
+      voiceEnergy += v * v;
+    }
+
+    const rms = Math.sqrt(rawEnergy / len);
+    const voiceRms = Math.min(Math.sqrt(voiceEnergy / len), rms);
+    const voiceRatio = voiceRms / Math.max(rms, 1e-6);
+
+    const active = this.ffHangRemaining > 0;
+    if (voiceRms > 0 && (!active || this.ffLastBandSnr < 2.0)) {
+      this.ffWindowValues.push(voiceRms);
+    }
+    this.ffWindowAccum += len;
+    if (this.ffWindowAccum >= this.ffWindowSamples) {
+      if (this.ffWindowValues.length > 0) {
+        this.ffWindowValues.sort((a, b) => a - b);
+        const q50 = this.ffWindowValues[Math.floor((this.ffWindowValues.length - 1) * 0.50)];
+        const blend = q50 < this.ffVoiceNoiseFloor ? 0.55 : 0.4;
+        this.ffVoiceNoiseFloor = Math.max(
+          this.ffMinFloor,
+          Math.min(this.ffMaxFloor, this.ffVoiceNoiseFloor * (1 - blend) + q50 * blend),
+        );
+        this.ffWindowValues.length = 0;
+      }
+      this.ffWindowAccum = 0;
+    }
+
+    const startThreshold = Math.max(this.ffMinSpeechRms, this.ffVoiceNoiseFloor * 2.15);
+    const sustainThreshold = Math.max(this.ffMinSpeechRms * 0.65, this.ffVoiceNoiseFloor * 1.40);
+    const threshold = active ? sustainThreshold : startThreshold;
+    const ratioThreshold = active ? 0.18 : 0.24;
+    const snrOk = this.stftFrames > 10 && (active ? this.ffLastBandSnr >= 1.4 : this.ffLastBandSnr >= 2.2);
+    const tonalOk = this.ffLastFlatness < 0.78 || this.ffLastBandSnr >= 3.5;
+    const frameSpeech = voiceRms >= threshold && voiceRatio >= ratioThreshold && snrOk && tonalOk;
+    if (frameSpeech) {
+      this.ffSpeechStreak = Math.min(4, this.ffSpeechStreak + 1);
+    } else {
+      this.ffSpeechStreak = 0;
+    }
+    let isSpeech = active ? frameSpeech : this.ffSpeechStreak >= 2;
+
+    const frameFactor = (alpha) => 1 - Math.pow(1 - alpha, len);
+    if (isSpeech) {
+      const noiseAwareCap = Math.min(this.ffMaxGain, Math.max(2.5, 0.028 / Math.max(this.ffVoiceNoiseFloor, 0.0005)));
+      const desiredGain = Math.max(this.ffMinGain, Math.min(noiseAwareCap, this.ffTargetRms / Math.max(voiceRms, 0.001)));
+      const a = desiredGain < this.ffAgcGain ? frameFactor(this.ffAgcDuckAlpha) : frameFactor(this.ffAgcLiftAlpha);
+      this.ffAgcGain += (desiredGain - this.ffAgcGain) * a;
+      this.ffTargetOutGain = this.ffAgcGain;
+    } else if (active) {
+      this.ffTargetOutGain = this.ffAgcGain;
+    } else {
+      const relaxTarget = Math.min(this.ffAgcGain, 2.0);
+      this.ffAgcGain += (relaxTarget - this.ffAgcGain) * frameFactor(this.ffAgcRelaxAlpha);
+      this.ffTargetOutGain = Math.min(1.0, Math.max(0.35, this.ffAgcGain * 0.15));
+    }
+
+    let outEnergy = 0;
+    for (let i = start; i < end; i++) {
+      const sample = Math.max(-1, Math.min(1, channel[i]));
+      if (this.stftPos === 0) {
+        this.stftIn.copyWithin(0, FFT_HOP);
+      }
+      this.stftIn[FFT_HOP + this.stftPos] = sample;
+      const outSampleRaw = this.stftHopOut[this.stftPos];
+      this.stftPos++;
+
+      const alpha = this.ffTargetOutGain > this.ffCurrentGain ? this.ffOutAttackAlpha : this.ffOutReleaseAlpha;
+      this.ffCurrentGain += (this.ffTargetOutGain - this.ffCurrentGain) * alpha;
+      const rawAbs = Math.abs(outSampleRaw);
+      if (rawAbs * this.ffCurrentGain > 0.85) {
+        const safeGain = 0.75 / Math.max(rawAbs, 1e-4);
+        if (safeGain < this.ffCurrentGain) this.ffCurrentGain = safeGain;
+        if (safeGain < this.ffAgcGain) this.ffAgcGain = Math.max(this.ffMinGain, safeGain);
+        if (safeGain < this.ffTargetOutGain) this.ffTargetOutGain = Math.max(this.ffMinGain, safeGain);
+      }
+      const outSample = softLimit(outSampleRaw * this.ffCurrentGain);
+      this.buffer[this.index++] = outSample < 0 ? Math.round(outSample * 32768) : Math.round(outSample * 32767);
+      outEnergy += outSample * outSample;
+
+      if (this.index === this.buffer.length) {
+        this.emitPacket({ audio: this.buffer.buffer, level: Math.sqrt(outEnergy / len) }, packetsOut);
+        this.buffer = new Int16Array(1024);
+        this.index = 0;
+      }
+
+      if (this.stftPos === FFT_HOP) {
+        const spec = this.runStftFrame(isSpeech);
+        this.ffLastBandSnr = spec.bandSnr;
+        this.ffLastFlatness = spec.flatness;
+        if (this.stftFrames > 10 && spec.flatness > 0.82 && spec.bandSnr < 2.2) {
+          isSpeech = false;
+        }
+        this.stftPos = 0;
+      }
+    }
+
+    if (isSpeech) {
+      this.ffHangRemaining = this.ffHangSamples;
+    } else {
+      if (this.ffHangRemaining > 0) {
+        this.ffHangRemaining = Math.max(0, this.ffHangRemaining - len);
+      }
+      if (this.ffLastBandSnr < 2.0) {
+        const fAlpha = voiceRms < this.ffVoiceNoiseFloor ? 0.25 : 0.08;
+        this.ffVoiceNoiseFloor = Math.max(
+          this.ffMinFloor,
+          Math.min(this.ffMaxFloor, this.ffVoiceNoiseFloor * (1 - fAlpha) + voiceRms * fAlpha),
+        );
+      }
+    }
+
+    return outEnergy;
   }
 
   runStftFrame(frameIsSpeech) {
@@ -275,6 +444,10 @@ class PcmGateCore {
   processSlice(channel, start, end, packetsOut) {
     const len = end - start;
     if (len <= 0) return 0;
+
+    if (this.noiseMode === 'far-field') {
+      return this.processFarFieldSlice(channel, start, end, packetsOut);
+    }
 
     if (this.noiseMode !== 'voice-focus') {
       let energy = 0;

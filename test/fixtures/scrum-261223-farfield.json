@@ -1,0 +1,26 @@
+{
+  "sourceFile": "Scrum 261223 - audio.m4a",
+  "sampleRate": 16000,
+  "channels": 1,
+  "durationSec": 9.5,
+  "silenceSourceRangeSec": [
+    618,
+    620
+  ],
+  "speechSourceRangeSec": [
+    62,
+    69.5
+  ],
+  "silenceRangeSec": [
+    0,
+    2
+  ],
+  "speechRangeSec": [
+    2,
+    9.5
+  ],
+  "silenceRms": 0.001822,
+  "speechRms": 0.005628,
+  "speechOverSilenceRatio": 3.09,
+  "transcriptHint": "네, 제가 하나 좀 엔지니어 분들에게 요청드리고 싶은 게 있는데 지금 프로젝트를 진행하면서"
+}

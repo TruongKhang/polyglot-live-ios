@@ -85,22 +85,51 @@ public class PolyglotNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionWebSoc
 
     @objc func configureAudioSession(_ call: CAPPluginCall) {
         let noiseMode = call.getString("noiseMode") ?? "voice-focus"
+        let isFarField = noiseMode == "far-field"
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .measurement,
-                options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
-            )
+            if isFarField {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .videoRecording,
+                    options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+                )
+            } else {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .measurement,
+                    options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+                )
+            }
             try? session.setPreferredSampleRate(16000.0)
             try? session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
+
+            var selectedPolarPattern = ""
+            if isFarField {
+                if let builtInMic = (session.availableInputs ?? []).first(where: { $0.portType == .builtInMic }),
+                   let dataSources = builtInMic.dataSources {
+                    if let omniSource = dataSources.first(where: {
+                        $0.supportedPolarPatterns?.contains(.omnidirectional) == true
+                    }) {
+                        try? omniSource.setPreferredPolarPattern(.omnidirectional)
+                        try? builtInMic.setPreferredDataSource(omniSource)
+                        selectedPolarPattern = AVAudioSession.PolarPattern.omnidirectional.rawValue
+                    }
+                }
+                if session.isInputGainSettable {
+                    try? session.setInputGain(1.0)
+                }
+            }
+
             call.resolve([
                 "ok": true,
                 "noiseMode": noiseMode,
                 "sampleRate": session.sampleRate,
                 "category": session.category.rawValue,
-                "mode": session.mode.rawValue
+                "mode": session.mode.rawValue,
+                "inputGain": session.inputGain,
+                "polarPattern": selectedPolarPattern
             ])
         } catch {
             call.reject("Failed to configure AVAudioSession: \(error.localizedDescription)", nil, error)

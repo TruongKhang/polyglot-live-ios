@@ -118,6 +118,11 @@ test('ios/App Xcode project, SPM package, Info.plist, Swift plugin, Storyboards,
   assert.match(pluginSwift, /kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly/);
   assert.match(pluginSwift, /\.playAndRecord/);
   assert.match(pluginSwift, /mode:\s*\.measurement/);
+  assert.match(pluginSwift, /mode:\s*\.videoRecording/);
+  assert.match(pluginSwift, /isInputGainSettable/);
+  assert.match(pluginSwift, /setInputGain/);
+  assert.match(pluginSwift, /setPreferredPolarPattern/);
+  assert.match(pluginSwift, /\.omnidirectional/);
   assert.match(pluginSwift, /URLSessionWebSocketTask/);
   assert.match(pluginSwift, /UIActivityViewController/);
   assert.match(pluginSwift, /popoverPresentationController/);

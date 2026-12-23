@@ -559,7 +559,7 @@ function normalizeSettings(input = {}) {
     model: /^gemini-[a-z0-9.-]{1,80}$/.test(input.model || '') ? input.model : DEFAULT_GEMINI_MODEL,
     polishModel,
     liveInterval: [0, 1000, 1500, 1800, 3000, 5000].includes(Number(input.liveInterval)) ? Number(input.liveInterval) : 1500,
-    noiseMode: ['voice-focus', 'raw-dialogue'].includes(input.noiseMode) ? input.noiseMode : 'voice-focus',
+    noiseMode: ['voice-focus', 'far-field', 'raw-dialogue'].includes(input.noiseMode) ? input.noiseMode : 'voice-focus',
     customVocabulary,
     remember: input.remember !== false,
     refineContext: input.refineContext !== false,

@@ -60,6 +60,12 @@
       <div class="section-kicker">AUDIO INPUT <span class="tiny-dot" id="input-dot"></span></div>
       <label class="field-label" for="microphone">Microphone</label>
       <select id="microphone"><option value="default">System default microphone</option></select>
+      <label class="field-label field-label-spaced" for="quick-noise-mode">Listening range</label>
+      <select id="quick-noise-mode">
+        <option value="voice-focus">Near · Voice focus (reduce noise)</option>
+        <option value="far-field">Room · Far-field boost (distant speakers)</option>
+        <option value="raw-dialogue">Studio · Raw unboosted</option>
+      </select>
       <div class="auto-language"><span class="globe-small"><svg><use href="#i-globe"/></svg></span><div><strong id="stt-summary-title">Gemini Live Streaming</strong><span id="stt-summary-detail">Source-locked · real-time captions</span></div></div>
       <div class="noise-mode-badge" id="noise-mode-badge"><span class="noise-mode-dot"></span><span id="noise-mode-summary">Voice focus active</span></div>
       <p class="side-note">Switch spoken or target languages anytime, or pause without ending the session.</p>
@@ -324,6 +330,7 @@
       <label class="settings-label" for="noise-mode">Audio noise &amp; music handling <span>Microphone filter</span></label>
       <select id="noise-mode">
         <option value="voice-focus">Voice focus · reduce background noise &amp; music (Recommended)</option>
+        <option value="far-field">Room / Far-field · adaptive boost for distant speakers</option>
         <option value="raw-dialogue">Raw studio · quiet room / distant speakers</option>
       </select>
       <p class="field-hint">Voice focus applies noise suppression and a speech-band filter to ignore music and ambient hum.</p>

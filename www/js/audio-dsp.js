@@ -1,5 +1,6 @@
 function normalizeNoiseMode(noiseMode) {
-  return noiseMode === 'raw-dialogue' ? 'raw-dialogue' : 'voice-focus';
+  if (noiseMode === 'raw-dialogue' || noiseMode === 'far-field') return noiseMode;
+  return 'voice-focus';
 }
 
 /**
@@ -12,7 +13,7 @@ function getMediaConstraints(deviceId = 'default', noiseMode = 'voice-focus') {
     deviceId: !deviceId || deviceId === 'default' ? undefined : { exact: deviceId },
     channelCount: 1,
     echoCancellation: false,
-    noiseSuppression: mode !== 'raw-dialogue',
+    noiseSuppression: mode === 'voice-focus',
     autoGainControl: true,
   };
 }
@@ -20,6 +21,8 @@ function getMediaConstraints(deviceId = 'default', noiseMode = 'voice-focus') {
 /**
  * Connect a Web Audio processing chain in front of the PCM capture worklet.
  * - raw-dialogue: gentle 85 Hz high-pass only (preserves quiet/distant detail).
+ * - far-field: 110 Hz high-pass -> 2.6 kHz presence boost (+4.5 dB) -> 7.2 kHz low-pass
+ *   (no DynamicsCompressor so the worklet's Voice-Aware Adaptive AGC + Soft Limiter controls level).
  * - voice-focus: 105 Hz high-pass -> 2.2 kHz presence boost -> 6.8 kHz low-pass
  *   -> gentle DynamicsCompressor to suppress rumble/hiss and level foreground speech.
  */
@@ -29,11 +32,24 @@ function createVoiceChain(audioContext, sourceNode, noiseMode = 'voice-focus') {
 
   const highpass = audioContext.createBiquadFilter();
   highpass.type = 'highpass';
-  highpass.frequency.value = mode === 'raw-dialogue' ? 85 : 105;
+  highpass.frequency.value = mode === 'raw-dialogue' ? 85 : (mode === 'far-field' ? 110 : 105);
   highpass.Q.value = 0.707;
   nodes.push(highpass);
 
-  if (mode !== 'raw-dialogue') {
+  if (mode === 'far-field') {
+    const presence = audioContext.createBiquadFilter();
+    presence.type = 'peaking';
+    presence.frequency.value = 2600;
+    presence.Q.value = 0.9;
+    presence.gain.value = 4.5;
+    nodes.push(presence);
+
+    const lowpass = audioContext.createBiquadFilter();
+    lowpass.type = 'lowpass';
+    lowpass.frequency.value = 7200;
+    lowpass.Q.value = 0.707;
+    nodes.push(lowpass);
+  } else if (mode !== 'raw-dialogue') {
     const presence = audioContext.createBiquadFilter();
     presence.type = 'peaking';
     presence.frequency.value = 2200;
