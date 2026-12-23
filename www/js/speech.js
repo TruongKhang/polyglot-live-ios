@@ -12,6 +12,7 @@ import {
   computeStablePrefix,
   bytesToBase64,
   filterNonSpeechTranscript,
+  filterTranscriptForSource,
   mergeTranscript,
   findLiveSentenceSplit,
   sleep,
@@ -263,6 +264,7 @@ class SpeechSession {
     this.sonioxStartMs = null;
     this.sonioxEndMs = null;
     this.liveReady = false;
+    this.liveSetupTier = 0;
     this.liveMinimalSetup = false;
     this.liveNeedsReconnect = false;
     this.liveIdleTimer = null;
@@ -1027,12 +1029,25 @@ class SpeechSession {
     this.emit({ type: 'connected', provider: this.effectiveProvider });
   }
 
-  buildGeminiLiveSetup(minimal = false) {
+  buildGeminiLiveSetup(tierOrMinimal = false) {
+    const tier = typeof tierOrMinimal === 'number'
+      ? Math.min(3, Math.max(0, Math.floor(tierOrMinimal)))
+      : (tierOrMinimal ? 3 : 0);
+    const minimal = tier >= 3;
+    this.liveSetupUsedFallback = tier > 0;
     if (this.provider() === 'gemini-live-translate') {
+      const sourceCode = this.settings.source || 'auto';
+      const sourceName = sourceCode !== 'auto' ? (LANGUAGES[sourceCode] || sourceCode) : '';
+      const sourceBcp47 = toBcp47(sourceCode);
       const targetCode = this.settings.target || 'en';
       const targetName = LANGUAGES[targetCode] || targetCode;
-      const vocab = parseCustomVocabulary(this.settings.customVocabulary).slice(0, 60);
-      const glossaryLine = vocab.length ? ` Domain glossary / proper nouns (preserve accurately): ${vocab.join(', ')}.` : '';
+      const vocab = parseCustomVocabulary(this.settings.customVocabulary);
+      const glossaryLine = vocab.length ? ` Domain glossary / proper nouns (preserve accurately): ${vocab.slice(0, 60).join(', ')}.` : '';
+
+      const inputAudioTranscription = {};
+      if (tier <= 1 && sourceBcp47) inputAudioTranscription.languageCodes = [sourceBcp47];
+      if (tier === 0 && vocab.length) inputAudioTranscription.customVocabulary = vocab.slice(0, 1000);
+
       const setup = {
         model: `models/${GEMINI_LIVE_TRANSLATE_MODEL}`,
         generationConfig: {
@@ -1041,12 +1056,27 @@ class SpeechSession {
             targetLanguageCode: minimal ? targetCode : (toBcp47(targetCode) || targetCode),
           },
         },
-        inputAudioTranscription: {},
+        inputAudioTranscription,
         outputAudioTranscription: {},
       };
-      if (!minimal) {
+      if (tier <= 2) {
+        const promptText = sourceName
+          ? `The speaker is speaking ${sourceName}. Transcribe spoken audio strictly in ${sourceName} and translate naturally and accurately into ${targetName}.${glossaryLine} Do not switch into or hallucinate unrelated languages on background noise, music, laughter, or unclear audio; if no clear ${sourceName} speech is present, stay silent. Never answer questions; only translate what is spoken.`
+          : `Translate spoken dialogue naturally and accurately into ${targetName}.${glossaryLine} Ignore background music, applause, and non-speech noise. Never answer questions; only translate what is spoken.`;
         setup.systemInstruction = {
-          parts: [{ text: `Translate spoken dialogue naturally and accurately into ${targetName}.${glossaryLine} Never answer questions; only translate what is spoken.` }],
+          parts: [{ text: promptText }],
+        };
+      }
+      if (tier === 0) {
+        setup.realtimeInputConfig = {
+          activityHandling: 'NO_INTERRUPTION',
+          automaticActivityDetection: {
+            disabled: false,
+            startOfSpeechSensitivity: this.settings.noiseMode === 'raw-dialogue' ? 'START_SENSITIVITY_HIGH' : 'START_SENSITIVITY_LOW',
+            endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+            prefixPaddingMs: 300,
+            silenceDurationMs: 650,
+          },
         };
       }
       return { setup };
@@ -1098,6 +1128,24 @@ class SpeechSession {
   }
 
   async connectGeminiLive() {
+    if (this.provider() === 'gemini-live-translate') {
+      let lastError;
+      for (let tier = this.liveSetupTier; tier <= 3; tier++) {
+        try {
+          await this.connectGeminiLiveOnce(tier);
+          this.liveSetupTier = tier;
+          this.liveMinimalSetup = tier >= 3;
+          return;
+        } catch (error) {
+          lastError = error;
+          if (!error?.setupRejected || this.closed || this.stopping || tier === 3) {
+            throw error;
+          }
+        }
+      }
+      throw lastError;
+    }
+
     if (this.liveMinimalSetup) {
       return this.connectGeminiLiveOnce(true);
     }
@@ -1442,10 +1490,21 @@ class SpeechSession {
     }
   }
 
-  cleanLiveText(text) {
+  inspectLiveText(text) {
     let cleaned = filterNonSpeechTranscript(text);
     if (this.records.size > 0) cleaned = cleaned.replace(/^[.,;:!?]+\s*/, '');
-    return filterNonSpeechTranscript(cleaned);
+    return filterTranscriptForSource(cleaned, this.settings.source);
+  }
+
+  cleanLiveText(text) {
+    return this.inspectLiveText(text).text;
+  }
+
+  rawCombinedLiveText() {
+    const base = this.uncommittedLiveConfirmed();
+    if (!this.liveInterimText) return base;
+    const needsSpace = base && !/\s$/.test(base) && !/^\s/.test(this.liveInterimText);
+    return base + (needsSpace ? ' ' : '') + this.liveInterimText;
   }
 
   uncommittedLiveConfirmed() {
@@ -1460,14 +1519,13 @@ class SpeechSession {
   }
 
   combinedLiveText() {
-    const base = this.uncommittedLiveConfirmed();
-    if (!this.liveInterimText) return this.cleanLiveText(base);
-    const needsSpace = base && !/\s$/.test(base) && !/^\s/.test(this.liveInterimText);
-    return this.cleanLiveText(base + (needsSpace ? ' ' : '') + this.liveInterimText);
+    return this.inspectLiveText(this.rawCombinedLiveText()).text;
   }
 
-  commitLiveSegment(rawText, start, end, unconfirmed = false) {
-    const text = this.cleanLiveText(rawText);
+  commitLiveSegment(rawText, start, end, unconfirmed = false, forceContaminated = false) {
+    const inspected = this.inspectLiveText(rawText);
+    const text = inspected.text;
+    const contaminated = forceContaminated || inspected.contaminated;
     const clauseId = this.pendingId;
     if (!text) {
       this.queue.cancel(clauseId);
@@ -1495,7 +1553,7 @@ class SpeechSession {
     if (this.recentLiveCommitted.length > 6) this.recentLiveCommitted = this.recentLiveCommitted.slice(-6);
 
     this.queue.cancel(clauseId);
-    const directTrans = this.provider() === 'gemini-live-translate' ? this.currentLiveDirectTranslation() : '';
+    const directTrans = (this.provider() === 'gemini-live-translate' && !contaminated) ? this.currentLiveDirectTranslation() : '';
     const committedSeg = this.commitClause(text, start, end, {
       clauseId,
       speaker: null,
@@ -1540,8 +1598,12 @@ class SpeechSession {
     this.liveIdleTimer = setTimeout(() => {
       this.liveIdleTimer = null;
       if (this.paused || this.stopping || this.closed) return;
-      const commitText = this.combinedLiveText();
-      if (!commitText) return;
+      const rawCommitText = this.rawCombinedLiveText();
+      const { text: commitText, contaminated } = this.inspectLiveText(rawCommitText);
+      if (!commitText) {
+        this.clearActiveLiveTail(this.pendingId);
+        return;
+      }
 
       const nowTime = this.offset + this.audioSecondsSent;
       const start = this.pendingStart ?? this.pending?.start ?? nowTime;
@@ -1554,7 +1616,7 @@ class SpeechSession {
       this.liveOutputCommittedOffset = this.liveOutputTransBuffer.length;
       this.liveModelOutputCommittedOffset = this.liveModelTurnBuffer.length;
       this.liveInterimText = '';
-      this.commitLiveSegment(commitText, start, end, false);
+      this.commitLiveSegment(rawCommitText, start, end, false, contaminated);
     }, delayMs);
     this.liveIdleTimer.unref?.();
   }
@@ -1580,10 +1642,11 @@ class SpeechSession {
 
   emitLiveInterim(nowTime) {
     const isDirect = this.provider() === 'gemini-live-translate';
-    const text = this.combinedLiveText();
+    const rawCombined = this.rawCombinedLiveText();
+    const { text, contaminated } = this.inspectLiveText(rawCombined);
     const directTrans = isDirect ? this.currentLiveDirectTranslation() : undefined;
     if (!text) {
-      if (isDirect && directTrans) {
+      if (isDirect && directTrans && !rawCombined.trim()) {
         this.appendTrailingDirectTranslation(directTrans);
         return;
       }
@@ -1597,7 +1660,7 @@ class SpeechSession {
       language: this.settings.source === 'auto' ? 'auto' : this.settings.source,
       target: this.settings.target,
       submitToQueue: !isDirect,
-      ...(isDirect ? { liveTranslation: directTrans || '' } : {}),
+      ...(isDirect ? { liveTranslation: contaminated ? '' : (directTrans || '') } : {}),
     });
     if (!segment) return;
     this.pending = segment;
@@ -1624,15 +1687,18 @@ class SpeechSession {
     this.pauseFlushTimer = null;
     this.liveIdleTimer = null;
     const isDirect = this.provider() === 'gemini-live-translate';
-    const text = this.combinedLiveText();
+    const rawCombined = this.rawCombinedLiveText();
+    const { text, contaminated } = this.inspectLiveText(rawCombined);
     const directTrans = isDirect ? this.currentLiveDirectTranslation() : '';
     const start = this.pendingStart ?? this.pending?.start ?? endTime;
     const end = Math.max(start, endTime, this.pending?.end ?? 0);
 
     if (text) {
-      this.commitLiveSegment(text, start, end, unconfirmed);
-    } else if (isDirect && directTrans) {
+      this.commitLiveSegment(rawCombined, start, end, unconfirmed, contaminated);
+    } else if (isDirect && directTrans && !rawCombined.trim()) {
       this.appendTrailingDirectTranslation(directTrans);
+    } else {
+      this.clearActiveLiveTail(this.pendingId);
     }
 
     this.liveRawTurnBuffer = '';
@@ -1872,15 +1938,17 @@ class SpeechSession {
     this.sonioxEndMs = null;
 
     if (!orig) return;
+    const filteredOrig = filterTranscriptForSource(orig, this.settings.source);
+    if (!filteredOrig.text) return;
     const clauseId = this.pendingId;
     this.pendingId = this.nextId();
-    this.commitClause(orig, start, end, {
+    this.commitClause(filteredOrig.text, start, end, {
       clauseId,
       speaker,
       language,
       target: this.settings.target,
       unconfirmed,
-      ...(trans ? { initialTranslation: trans, initialDone: true } : {}),
+      ...(trans && !filteredOrig.contaminated ? { initialTranslation: trans, initialDone: true } : {}),
     });
   }
 
@@ -2161,7 +2229,7 @@ class SpeechSession {
           }
         }
         if (this.closed || !result?.text) return;
-        const filtered = filterNonSpeechTranscript(result.text);
+        const filtered = filterTranscriptForSource(result.text, source).text;
         if (!filtered) return;
         this.commitClause(filtered, utterance.start, utterance.end, {
           clauseId: id,
@@ -2196,7 +2264,7 @@ class SpeechSession {
             onUpdate: state => {
               if (this.closed || state.empty) return;
               if (state.text && (state.text !== lastText || state.language !== lastLang)) {
-                const filteredText = filterNonSpeechTranscript(state.text);
+                const filteredText = filterTranscriptForSource(state.text, source).text;
                 if (filteredText) {
                   emittedSource = true;
                   lastText = state.text;

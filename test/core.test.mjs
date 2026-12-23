@@ -20,6 +20,7 @@ import {
   bytesToBase64,
   base64ToBytes,
   filterNonSpeechTranscript,
+  filterTranscriptForSource,
   mergeTranscript,
   findLiveSentenceSplit,
   normalizeSettings,
@@ -2152,5 +2153,132 @@ test('default setup cascades gemini-live-translate -> gemini-live and setLanguag
     assert.equal(swapSockets[1].sent[0].setup.generationConfig.translationConfig.targetLanguageCode, 'ko-KR');
   } finally {
     sw.dispose();
+  }
+});
+
+test('filterTranscriptForSource strips Thai/Devanagari/foreign hallucinations while preserving legitimate loanwords and auto mode', () => {
+  const thaiMixed = filterTranscriptForSource('그날 아직도 ที่ อบ อุ่นจัง', 'ko');
+  assert.equal(thaiMixed.text, '');
+  assert.equal(thaiMixed.contaminated, true);
+
+  const devMixed = filterTranscriptForSource('I टपका उनने मन 기적 소리 끊어진 밤에 고맙습니다', 'ko');
+  assert.equal(devMixed.contaminated, true);
+  assert.match(devMixed.text, /기적 소리/);
+  assert.doesNotMatch(devMixed.text, /टपका|उनने|मन/);
+
+  const frenchRepeat = filterTranscriptForSource('Attends, attends, attends.', 'ko');
+  assert.equal(frenchRepeat.text, '');
+  assert.equal(frenchRepeat.contaminated, true);
+
+  const spanishHall = filterTranscriptForSource('Ay, yo ni me acuerdo yo,', 'ko');
+  assert.equal(spanishHall.text, '');
+  assert.equal(spanishHall.contaminated, true);
+
+  const legitMixed = filterTranscriptForSource('오늘 Kubernetes API v1.0.0 배포할게요.', 'ko');
+  assert.equal(legitMixed.text, '오늘 Kubernetes API v1.0.0 배포할게요.');
+  assert.equal(legitMixed.contaminated, false);
+
+  const okAck = filterTranscriptForSource('OK', 'ko');
+  assert.equal(okAck.text, 'OK');
+  assert.equal(okAck.contaminated, false);
+
+  const autoMode = filterTranscriptForSource('ที่ อบ อุ่นจัง', 'auto');
+  assert.equal(autoMode.text, 'ที่ อบ อุ่นจัง');
+  assert.equal(autoMode.contaminated, false);
+});
+
+test('gemini-live-translate uses tiered source-locked setup and suppresses contaminated hallucinated turns', async () => {
+  const sockets = [];
+  class TieredSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      this.sent = [];
+      sockets.push(this);
+      queueMicrotask(() => this.emit('open'));
+    }
+    send(payload) {
+      const msg = JSON.parse(payload);
+      this.sent.push(msg);
+      if (msg.setup) {
+        if (sockets.length === 1) {
+          queueMicrotask(() => this.emit('message', JSON.stringify({ error: { message: 'Unsupported realtimeInputConfig' } })));
+        } else {
+          queueMicrotask(() => this.emit('message', JSON.stringify({ setupComplete: {} })));
+        }
+      }
+    }
+    close() { this.readyState = 3; this.emit('close'); }
+    terminate() { this.readyState = 3; }
+  }
+
+  const events = [];
+  let translatedCleanText = '';
+  const fakeFetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    translatedCleanText = body.contents[0].parts[0].text;
+    return fakeStream([{ candidates: [{ content: { parts: [{ text: 'Thank you on the quiet night.' }] }, finishReason: 'STOP' }] }]);
+  };
+
+  const session = new SpeechSession(
+    { sttProvider: 'gemini-live-translate', source: 'ko', target: 'en', noiseMode: 'voice-focus', customVocabulary: 'Polyglot Live' },
+    { gemini: 'gem-key' },
+    e => events.push(e),
+    { WebSocketImpl: TieredSocket, fetchImpl: fakeFetch, paragraphMerge: false },
+  );
+
+  try {
+    const tier0 = session.buildGeminiLiveSetup(0);
+    assert.deepEqual(tier0.setup.inputAudioTranscription.languageCodes, ['ko-KR']);
+    assert.deepEqual(tier0.setup.inputAudioTranscription.customVocabulary, ['Polyglot Live']);
+    assert.match(tier0.setup.systemInstruction.parts[0].text, /speaking Korean/i);
+    assert.equal(tier0.setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
+
+    await session.start(16000, 0);
+    assert.equal(sockets.length, 2);
+    assert.equal(session.liveSetupTier, 1);
+    assert.deepEqual(sockets[1].sent[0].setup.inputAudioTranscription.languageCodes, ['ko-KR']);
+    assert.match(sockets[1].sent[0].setup.systemInstruction.parts[0].text, /speaking Korean/i);
+    assert.equal(sockets[1].sent[0].setup.realtimeInputConfig, undefined);
+
+    // 1. Clean Korean turn commits with direct translation.
+    session.consumeGeminiLive({
+      serverContent: {
+        inputTranscription: { text: '안녕하세요.' },
+        outputTranscription: { text: 'Hello.' },
+        turnComplete: true,
+      },
+    });
+    assert.equal(events.filter(e => e.type === 'segment' && e.segment.final).length, 1);
+
+    // 2. Pure hallucinated Spanish turn must be dropped and NOT append English onto the previous Korean paragraph.
+    session.consumeGeminiLive({
+      serverContent: {
+        inputTranscription: { text: 'Ay, yo ni me acuerdo yo,' },
+        outputTranscription: { text: 'Oh, I do not even remember,' },
+        turnComplete: true,
+      },
+    });
+    assert.equal(events.filter(e => e.type === 'segment' && e.segment.final).length, 1);
+    assert.ok(events.filter(e => e.type === 'translation').every(e => !/remember/i.test(e.text)));
+
+    // 3. Mixed Korean+Devanagari turn strips Devanagari, discards contaminated outputTranscription, and re-translates cleanly via Gemini.
+    session.consumeGeminiLive({
+      serverContent: {
+        inputTranscription: { text: 'I टपका उनने मन 기적 소리 끊어진 밤에 고맙습니다.' },
+        outputTranscription: { text: 'I dripped them in my heart thank you.' },
+        turnComplete: true,
+      },
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const finals = events.filter(e => e.type === 'segment' && e.segment.final);
+    assert.equal(finals.length, 2);
+    assert.doesNotMatch(finals[1].segment.text, /टपका|उनने|मन/);
+    assert.match(finals[1].segment.text, /기적 소리/);
+    assert.ok(translatedCleanText.includes('기적 소리'));
+    assert.ok(events.filter(e => e.type === 'translation').every(e => !/dripped/i.test(e.text)));
+  } finally {
+    session.dispose();
   }
 });

@@ -145,6 +145,106 @@ function filterNonSpeechTranscript(text = '') {
   return cleaned;
 }
 
+const SOURCE_SCRIPT_RULES = {
+  ko: { nativeRe: /\p{Script=Hangul}/u, allowedLetterRe: /^[\p{Script=Hangul}\p{Script=Han}\p{Script=Latin}]$/u, isLatinNative: false },
+  ja: { nativeRe: /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u, allowedLetterRe: /^[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Latin}]$/u, isLatinNative: false },
+  zh: { nativeRe: /\p{Script=Han}/u, allowedLetterRe: /^[\p{Script=Han}\p{Script=Bopomofo}\p{Script=Latin}]$/u, isLatinNative: false },
+  'zh-TW': { nativeRe: /\p{Script=Han}/u, allowedLetterRe: /^[\p{Script=Han}\p{Script=Bopomofo}\p{Script=Latin}]$/u, isLatinNative: false },
+  th: { nativeRe: /\p{Script=Thai}/u, allowedLetterRe: /^[\p{Script=Thai}\p{Script=Latin}]$/u, isLatinNative: false },
+  hi: { nativeRe: /\p{Script=Devanagari}/u, allowedLetterRe: /^[\p{Script=Devanagari}\p{Script=Latin}]$/u, isLatinNative: false },
+  ar: { nativeRe: /\p{Script=Arabic}/u, allowedLetterRe: /^[\p{Script=Arabic}\p{Script=Latin}]$/u, isLatinNative: false },
+  ur: { nativeRe: /\p{Script=Arabic}/u, allowedLetterRe: /^[\p{Script=Arabic}\p{Script=Latin}]$/u, isLatinNative: false },
+  ru: { nativeRe: /\p{Script=Cyrillic}/u, allowedLetterRe: /^[\p{Script=Cyrillic}\p{Script=Latin}]$/u, isLatinNative: false },
+  uk: { nativeRe: /\p{Script=Cyrillic}/u, allowedLetterRe: /^[\p{Script=Cyrillic}\p{Script=Latin}]$/u, isLatinNative: false },
+  el: { nativeRe: /\p{Script=Greek}/u, allowedLetterRe: /^[\p{Script=Greek}\p{Script=Latin}]$/u, isLatinNative: false },
+  he: { nativeRe: /\p{Script=Hebrew}/u, allowedLetterRe: /^[\p{Script=Hebrew}\p{Script=Latin}]$/u, isLatinNative: false },
+  bn: { nativeRe: /\p{Script=Bengali}/u, allowedLetterRe: /^[\p{Script=Bengali}\p{Script=Latin}]$/u, isLatinNative: false },
+  ta: { nativeRe: /\p{Script=Tamil}/u, allowedLetterRe: /^[\p{Script=Tamil}\p{Script=Latin}]$/u, isLatinNative: false },
+  te: { nativeRe: /\p{Script=Telugu}/u, allowedLetterRe: /^[\p{Script=Telugu}\p{Script=Latin}]$/u, isLatinNative: false },
+  en: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  vi: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  es: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  fr: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  de: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  pt: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  it: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  id: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  tr: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  nl: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  pl: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  sv: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  fi: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  da: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  cs: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  ro: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  hu: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  ms: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+  fil: { nativeRe: /\p{Script=Latin}/u, allowedLetterRe: /^\p{Script=Latin}$/u, isLatinNative: true },
+};
+
+const LATIN_DIACRITIC_RE = /[¿¡À-ÖØ-öø-ÿĀ-žḀ-ỿ]/;
+const FOREIGN_LATIN_STOPWORDS = new Set([
+  'attends', 'merci', 'bonjour', 'bonsoir', 'salut', 'gracias', 'acuerdo',
+  'buenos', 'buenas', 'señor', 'señora', 'porque', 'también', 'estoy',
+  'estamos', 'danke', 'bitte', 'obrigado', 'obrigada', 'ciao', 'prego',
+]);
+
+function filterTranscriptForSource(text = '', sourceLang = 'auto') {
+  const base = filterNonSpeechTranscript(text);
+  if (!base) return { text: '', contaminated: false };
+  const rule = sourceLang && sourceLang !== 'auto' ? SOURCE_SCRIPT_RULES[sourceLang] : null;
+  if (!rule) return { text: base, contaminated: false };
+
+  const tokens = base.split(/\s+/).filter(Boolean);
+  const kept = [];
+  let totalLetters = 0;
+  let foreignLetters = 0;
+  let foreignTokens = 0;
+
+  for (const token of tokens) {
+    const letters = token.match(/\p{L}/gu) || [];
+    totalLetters += letters.length;
+    let isForeign = false;
+
+    for (const ch of letters) {
+      if (!rule.allowedLetterRe.test(ch)) {
+        isForeign = true;
+        break;
+      }
+    }
+    if (!isForeign && !rule.isLatinNative && LATIN_DIACRITIC_RE.test(token)) {
+      isForeign = true;
+    }
+
+    if (isForeign) {
+      foreignTokens++;
+      foreignLetters += Math.max(1, letters.length);
+    } else {
+      kept.push(token);
+    }
+  }
+
+  if (totalLetters > 0 && foreignLetters / totalLetters >= 0.4) {
+    return { text: '', contaminated: true };
+  }
+
+  const cleaned = filterNonSpeechTranscript(kept.join(' ').replace(/\s+([,.!?;:])/g, '$1').trim());
+  if (!cleaned) {
+    return { text: '', contaminated: foreignTokens > 0 || base !== '' };
+  }
+
+  if (!rule.isLatinNative && !rule.nativeRe.test(cleaned)) {
+    const words = cleaned.toLowerCase().split(/[\s,.!?~…\-–—'"“”‘’()]+/).filter(Boolean);
+    const hasTripleRepeat = words.length >= 3 && words.every(w => w === words[0]);
+    const hasForeignStopword = words.some(w => FOREIGN_LATIN_STOPWORDS.has(w));
+    if (hasTripleRepeat || hasForeignStopword) {
+      return { text: '', contaminated: true };
+    }
+  }
+
+  return { text: cleaned, contaminated: foreignTokens > 0 };
+}
+
 const GEMINI_SAFETY_FINISH_REASONS = new Set([
   'SAFETY', 'RECITATION', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII',
 ]);
@@ -1670,6 +1770,7 @@ export {
   bytesToBase64,
   base64ToBytes,
   filterNonSpeechTranscript,
+  filterTranscriptForSource,
   mergeTranscript,
   computeStablePrefix,
   findLiveSentenceSplit,
