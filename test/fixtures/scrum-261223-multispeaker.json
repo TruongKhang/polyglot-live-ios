@@ -1,0 +1,50 @@
+{
+  "sourceFile": "Scrum 261223 - audio.m4a",
+  "sourceQaTrack": "07-scrum-room-korean.wav",
+  "sampleRate": 16000,
+  "channels": 1,
+  "durationSec": 10.2,
+  "silenceRangeSec": [
+    0,
+    1.5
+  ],
+  "silenceRms": 0.001855,
+  "speakers": [
+    {
+      "id": "ENG_A",
+      "sourceQaRangeSec": [
+        2.6,
+        5.1
+      ],
+      "rangeSec": [
+        1.5,
+        4
+      ],
+      "rms": 0.014942
+    },
+    {
+      "id": "ENG_B",
+      "sourceQaRangeSec": [
+        14.8,
+        17.3
+      ],
+      "rangeSec": [
+        4.6,
+        7.1
+      ],
+      "rms": 0.009276
+    },
+    {
+      "id": "ENG_C",
+      "sourceQaRangeSec": [
+        32.2,
+        34.7
+      ],
+      "rangeSec": [
+        7.7,
+        10.2
+      ],
+      "rms": 0.014196
+    }
+  ]
+}

@@ -22,5 +22,9 @@
   "silenceRms": 0.001822,
   "speechRms": 0.005628,
   "speechOverSilenceRatio": 3.09,
-  "transcriptHint": "네, 제가 하나 좀 엔지니어 분들에게 요청드리고 싶은 게 있는데 지금 프로젝트를 진행하면서"
+  "transcriptHint": "네, 제가 하나 좀 엔지니어 분들에게 요청드리고 싶은 게 있는데 지금 프로젝트를 진행하면서",
+  "activeSpeechRangeSec": [
+    2.4,
+    9.5
+  ]
 }

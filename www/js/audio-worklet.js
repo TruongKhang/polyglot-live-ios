@@ -214,7 +214,7 @@ class PcmGateCore {
     this.ffLastBandSnr = 0;
     this.ffLastFlatness = 1;
     this.ffSpeechStreak = 0;
-    this.ffHangSamples = Math.round(0.45 * sr);
+    this.ffHangSamples = Math.round(0.32 * sr);
     this.ffHangRemaining = 0;
     this.ffWindowSamples = Math.round(0.5 * sr);
     this.ffWindowAccum = 0;
@@ -225,8 +225,8 @@ class PcmGateCore {
     this.ffAgcGain = 1.0;
     this.ffCurrentGain = 1.0;
     this.ffTargetOutGain = 1.0;
-    this.ffAgcDuckAlpha = 1 - Math.exp(-1 / (0.015 * sr));
-    this.ffAgcLiftAlpha = 1 - Math.exp(-1 / (0.120 * sr));
+    this.ffAgcDuckAlpha = 1 - Math.exp(-1 / (0.012 * sr));
+    this.ffAgcLiftAlpha = 1 - Math.exp(-1 / (0.055 * sr));
     this.ffAgcRelaxAlpha = 1 - Math.exp(-1 / (1.500 * sr));
     this.ffOutAttackAlpha = 1 - Math.exp(-1 / (0.004 * sr));
     this.ffOutReleaseAlpha = 1 - Math.exp(-1 / (0.040 * sr));
@@ -238,19 +238,23 @@ class PcmGateCore {
 
     let rawEnergy = 0;
     let voiceEnergy = 0;
+    let peak = 0;
     for (let i = start; i < end; i++) {
       const sample = Math.max(-1, Math.min(1, channel[i]));
+      const absSample = Math.abs(sample);
+      if (absSample > peak) peak = absSample;
       rawEnergy += sample * sample;
       const v = stepBiquad(this.lp, stepBiquad(this.hp2, stepBiquad(this.hp1, sample)));
       voiceEnergy += v * v;
     }
 
     const rms = Math.sqrt(rawEnergy / len);
+    const crest = peak / Math.max(rms, 1e-6);
     const voiceRms = Math.min(Math.sqrt(voiceEnergy / len), rms);
     const voiceRatio = voiceRms / Math.max(rms, 1e-6);
 
     const active = this.ffHangRemaining > 0;
-    if (voiceRms > 0 && (!active || this.ffLastBandSnr < 2.0)) {
+    if (voiceRms > 0 && !active && this.ffLastBandSnr < 2.0 && crest < 5.0) {
       this.ffWindowValues.push(voiceRms);
     }
     this.ffWindowAccum += len;
@@ -272,15 +276,18 @@ class PcmGateCore {
     const sustainThreshold = Math.max(this.ffMinSpeechRms * 0.65, this.ffVoiceNoiseFloor * 1.40);
     const threshold = active ? sustainThreshold : startThreshold;
     const ratioThreshold = active ? 0.18 : 0.24;
+    const isImpulsive = crest >= 5.2;
     const snrOk = this.stftFrames > 10 && (active ? this.ffLastBandSnr >= 1.4 : this.ffLastBandSnr >= 2.2);
-    const tonalOk = this.ffLastFlatness < 0.78 || this.ffLastBandSnr >= 3.5;
-    const frameSpeech = voiceRms >= threshold && voiceRatio >= ratioThreshold && snrOk && tonalOk;
+    const tonalOk = active
+      ? (this.ffLastFlatness < 0.80 || this.ffLastBandSnr >= 3.0)
+      : (this.ffLastFlatness < 0.65);
+    const frameSpeech = voiceRms >= threshold && voiceRatio >= ratioThreshold && snrOk && tonalOk && (active || !isImpulsive);
     if (frameSpeech) {
-      this.ffSpeechStreak = Math.min(4, this.ffSpeechStreak + 1);
+      this.ffSpeechStreak = Math.min(8, this.ffSpeechStreak + 1);
     } else {
       this.ffSpeechStreak = 0;
     }
-    let isSpeech = active ? frameSpeech : this.ffSpeechStreak >= 2;
+    let isSpeech = active ? frameSpeech : this.ffSpeechStreak >= 4;
 
     const frameFactor = (alpha) => 1 - Math.pow(1 - alpha, len);
     if (isSpeech) {
@@ -294,7 +301,11 @@ class PcmGateCore {
     } else {
       const relaxTarget = Math.min(this.ffAgcGain, 2.0);
       this.ffAgcGain += (relaxTarget - this.ffAgcGain) * frameFactor(this.ffAgcRelaxAlpha);
-      this.ffTargetOutGain = Math.min(1.0, Math.max(0.35, this.ffAgcGain * 0.15));
+      if (isImpulsive || this.ffLastFlatness >= 0.65) {
+        this.ffTargetOutGain = 0.45;
+      } else {
+        this.ffTargetOutGain = Math.min(0.65, Math.max(0.35, this.ffAgcGain * 0.15));
+      }
     }
 
     let outEnergy = 0;
@@ -327,7 +338,7 @@ class PcmGateCore {
       }
 
       if (this.stftPos === FFT_HOP) {
-        const spec = this.runStftFrame(isSpeech);
+        const spec = this.runStftFrame(isSpeech, true);
         this.ffLastBandSnr = spec.bandSnr;
         this.ffLastFlatness = spec.flatness;
         if (this.stftFrames > 10 && spec.flatness > 0.82 && spec.bandSnr < 2.2) {
@@ -343,7 +354,7 @@ class PcmGateCore {
       if (this.ffHangRemaining > 0) {
         this.ffHangRemaining = Math.max(0, this.ffHangRemaining - len);
       }
-      if (this.ffLastBandSnr < 2.0) {
+      if (!active && this.ffLastBandSnr < 2.0 && crest < 5.0) {
         const fAlpha = voiceRms < this.ffVoiceNoiseFloor ? 0.25 : 0.08;
         this.ffVoiceNoiseFloor = Math.max(
           this.ffMinFloor,
@@ -355,7 +366,7 @@ class PcmGateCore {
     return outEnergy;
   }
 
-  runStftFrame(frameIsSpeech) {
+  runStftFrame(frameIsSpeech, freezeNoiseOnSpeech = false) {
     const re = this.fftRe;
     const im = this.fftIm;
     for (let i = 0; i < FFT_SIZE; i++) {
@@ -380,7 +391,13 @@ class PcmGateCore {
         this.noisePsd[k] = Math.max(1e-7, this.noisePsd[k] * (1 - wAlpha) + psd * wAlpha);
       } else {
         const nPrev = this.noisePsd[k];
-        if (psd < nPrev) {
+        if (freezeNoiseOnSpeech) {
+          if (psd < nPrev) {
+            this.noisePsd[k] = Math.max(1e-7, nPrev * 0.80 + psd * 0.20);
+          } else if (!frameIsSpeech && psd < nPrev * 4.0) {
+            this.noisePsd[k] = Math.max(1e-7, nPrev * 0.96 + psd * 0.04);
+          }
+        } else if (psd < nPrev) {
           this.noisePsd[k] = Math.max(1e-7, nPrev * 0.85 + psd * 0.15);
         } else if (!frameIsSpeech) {
           this.noisePsd[k] = Math.max(1e-7, nPrev * 0.97 + psd * 0.03);
