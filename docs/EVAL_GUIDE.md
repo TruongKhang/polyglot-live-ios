@@ -25,6 +25,12 @@ Evaluates real audio with real Gemini (zero mocks):
 # CI Gate + Offline Capability Benchmark (0 API calls)
 powershell -ExecutionPolicy Bypass -File .\scripts\run-eval.ps1
 
+# Strict zero-regression check (maxDrop = 0)
+powershell -ExecutionPolicy Bypass -File .\scripts\run-eval.ps1 --strict
+
+# Compare PR against an explicit baseline and verify baseline ratchet integrity
+powershell -ExecutionPolicy Bypass -File .\scripts\run-eval.ps1 --strict --baseline path\to\main-baseline.json --verify-pr-baseline eval/baseline.json
+
 # Fast check (skip subprocess full test suite)
 powershell -ExecutionPolicy Bypass -File .\scripts\run-eval.ps1 --fast
 
@@ -43,5 +49,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-eval.ps1 --update-baselin
 ```
 
 Optional: create a gitignored `eval/local-tracks.json` listing private local recordings to include automatically in `--live` runs.
+
+> **PR CI Policy:** Pull requests targeting `main` run `eval/run-eval.mjs --strict --baseline <origin/main baseline> --verify-pr-baseline eval/baseline.json`. All 8 CI Gate suites must pass, no capability score may drop (`maxDrop = 0`), and `eval/baseline.json` can only ratchet upward (never lowered, never exceeding measured scores). See [CONTRIBUTING.md](../CONTRIBUTING.md) for the full branch → verify → PR → merge workflow.
 
 > **Security:** `--live` strictly reads `process.env.GEMINI_API_KEY` and never reads saved keys from Keychain or `settings.json`.

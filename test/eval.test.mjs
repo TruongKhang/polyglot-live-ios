@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,7 @@ import {
   computeHallucinationF1,
   computeWeightedScore,
   compareAgainstBaseline,
+  validateBaselineRatchet,
 } from '../eval/scoring.mjs';
 import { HALLUCINATION_CASES, HOLDOUT_HYGIENE_CASES, BLIP_CASES, TIMESTAMP_CASES, discoverLiveTracks } from '../eval/cases.mjs';
 import { TRACK_REFERENCES } from '../eval/references.mjs';
@@ -263,4 +265,161 @@ test('live-eval evaluators score live streaming, offline 2-stage, translation ju
     },
   });
   assert.ok(combined.trackScore > 0 && combined.trackScore <= 100);
+});
+
+test('compareAgainstBaseline strict mode rejects any score drop or missing baseline dimension', () => {
+  const baseline = {
+    schemaVersion: 2,
+    capability: {
+      overallScore: 58.22,
+      overallMinScore: 53.22,
+      overallMaxDrop: 2.0,
+      dimensions: {
+        acoustic_headroom: { name: 'Acoustic', score: 81.32, minScore: 76.32, maxDrop: 2.5 },
+        unseen_hygiene_holdout: { name: 'Holdout', score: 35.12, minScore: 30.12, maxDrop: 2.5 },
+      },
+    },
+  };
+
+  const tie = compareAgainstBaseline({
+    ciGate: { passed: true, checks: [] },
+    capability: {
+      overallScore: 58.22,
+      dimensions: [
+        { id: 'acoustic_headroom', name: 'Acoustic', score: 81.32, weight: 0.5 },
+        { id: 'unseen_hygiene_holdout', name: 'Holdout', score: 35.12, weight: 0.5 },
+      ],
+    },
+  }, baseline, { strict: true });
+  assert.equal(tie.passed, true);
+  assert.equal(tie.strict, true);
+  assert.equal(tie.overallMaxDrop, 0);
+  assert.equal(tie.dimensions.acoustic_headroom.maxDrop, 0);
+
+  const improved = compareAgainstBaseline({
+    ciGate: { passed: true, checks: [] },
+    capability: {
+      overallScore: 59.0,
+      dimensions: [
+        { id: 'acoustic_headroom', name: 'Acoustic', score: 82.0, weight: 0.5 },
+        { id: 'unseen_hygiene_holdout', name: 'Holdout', score: 36.0, weight: 0.5 },
+      ],
+    },
+  }, baseline, { strict: true });
+  assert.equal(improved.passed, true);
+
+  // Even a -0.01 drop on one dimension fails under strict mode even when overall improves.
+  const tinyDrop = compareAgainstBaseline({
+    ciGate: { passed: true, checks: [] },
+    capability: {
+      overallScore: 60.0,
+      dimensions: [
+        { id: 'acoustic_headroom', name: 'Acoustic', score: 84.89, weight: 0.5 },
+        { id: 'unseen_hygiene_holdout', name: 'Holdout', score: 35.11, weight: 0.5 },
+      ],
+    },
+  }, baseline, { strict: true });
+  assert.equal(tinyDrop.passed, false);
+  assert.ok(tinyDrop.regressions.some(r => r.id === 'unseen_hygiene_holdout' && /strict no-regression/.test(r.reasons[0])));
+
+  const missingDim = compareAgainstBaseline({
+    ciGate: { passed: true, checks: [] },
+    capability: {
+      overallScore: 81.32,
+      dimensions: [
+        { id: 'acoustic_headroom', name: 'Acoustic', score: 81.32, weight: 1.0 },
+      ],
+    },
+  }, baseline, { strict: true });
+  assert.equal(missingDim.passed, false);
+  assert.ok(missingDim.regressions.some(r => r.id === 'unseen_hygiene_holdout' && /missing baseline dimension/.test(r.reasons[0])));
+});
+
+test('validateBaselineRatchet allows unchanged/upward baselines and rejects tampering', () => {
+  const base = {
+    schemaVersion: 2,
+    capability: {
+      overallScore: 58.22,
+      overallMinScore: 58.22,
+      overallMaxDrop: 0,
+      dimensions: {
+        acoustic_headroom: { score: 81.32, minScore: 81.32, maxDrop: 0 },
+        unseen_hygiene_holdout: { score: 35.12, minScore: 35.12, maxDrop: 0 },
+      },
+    },
+  };
+  const reportSame = {
+    capability: {
+      overallScore: 58.22,
+      dimensions: [
+        { id: 'acoustic_headroom', score: 81.32 },
+        { id: 'unseen_hygiene_holdout', score: 35.12 },
+      ],
+    },
+  };
+  assert.equal(validateBaselineRatchet(reportSame, base, base).passed, true);
+
+  const reportBetter = {
+    capability: {
+      overallScore: 60.0,
+      dimensions: [
+        { id: 'acoustic_headroom', score: 82.0 },
+        { id: 'unseen_hygiene_holdout', score: 38.0 },
+      ],
+    },
+  };
+  const ratcheted = {
+    schemaVersion: 2,
+    capability: {
+      overallScore: 60.0,
+      overallMinScore: 60.0,
+      overallMaxDrop: 0,
+      dimensions: {
+        acoustic_headroom: { score: 82.0, minScore: 82.0, maxDrop: 0 },
+        unseen_hygiene_holdout: { score: 38.0, minScore: 38.0, maxDrop: 0 },
+      },
+    },
+  };
+  assert.equal(validateBaselineRatchet(reportBetter, ratcheted, base).passed, true);
+
+  const lowered = structuredClone(base);
+  lowered.capability.dimensions.acoustic_headroom.score = 80.0;
+  assert.equal(validateBaselineRatchet(reportSame, lowered, base).passed, false);
+
+  const inflated = structuredClone(base);
+  inflated.capability.overallScore = 65.0;
+  assert.equal(validateBaselineRatchet(reportSame, inflated, base).passed, false);
+
+  const loosened = structuredClone(base);
+  loosened.capability.overallMaxDrop = 2.0;
+  assert.equal(validateBaselineRatchet(reportSame, loosened, base).passed, false);
+
+  const removed = structuredClone(base);
+  delete removed.capability.dimensions.unseen_hygiene_holdout;
+  assert.equal(validateBaselineRatchet(reportSame, removed, base).passed, false);
+});
+
+test('PR workflow files and strict CI eval configuration are present and wired correctly', () => {
+  const workflow = fs.readFileSync(path.join(ROOT_DIR, '.github/workflows/eval.yml'), 'utf8');
+  for (const snippet of [
+    'Code & Unit Checks',
+    'Eval Gate (No Regressions)',
+    '--strict',
+    '--baseline',
+    '--verify-pr-baseline',
+    'scripts/ci-hygiene.mjs',
+    '<!-- polyglot-eval-scorecard -->',
+  ]) {
+    assert.ok(workflow.includes(snippet), `expected .github/workflows/eval.yml to contain ${snippet}`);
+  }
+  for (const rel of [
+    '.github/pull_request_template.md',
+    'AGENTS.md',
+    'CONTRIBUTING.md',
+    'scripts/ci-hygiene.mjs',
+    'scripts/pr-workflow.ps1',
+    'scripts/pr-workflow.sh',
+  ]) {
+    assert.ok(fs.existsSync(path.join(ROOT_DIR, rel)), `missing required workflow file: ${rel}`);
+  }
 });
