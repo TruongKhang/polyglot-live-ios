@@ -17,6 +17,9 @@
     <a href="https://github.com/TruongKhang/polyglot-live">
       <img src="https://img.shields.io/badge/Companion-Windows%20Desktop-0f766e" alt="Polyglot Live Desktop" />
     </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-BSL--1.1-f59e0b" alt="License: BSL-1.1" />
+    </a>
   </p>
 
   <p>
@@ -119,4 +122,7 @@ Documentation:
 
 ## License
 
-No `LICENSE` file is currently included in this repository (all rights reserved by default until a license is added). See the companion desktop repo's license for reference.
+Licensed under the **[Business Source License 1.1 (`BUSL-1.1`)](LICENSE)** — free for **personal, individual non-commercial use** and non-production development, testing, and evaluation.
+
+- **Commercial / B2B production use**, paid redistribution (including commercial app stores/marketplaces), or offering Polyglot Live as a hosted/commercial service requires a separate **[Commercial License](COMMERCIAL_LICENSE.md)**.
+- **Open-source conversion:** Each release automatically converts to **Apache License 2.0 (`Apache-2.0`)** on **2030-12-25** (or 4 years from its first public distribution under BSL 1.1, whichever comes first).
