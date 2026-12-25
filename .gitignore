@@ -10,3 +10,4 @@ ios/App/App/public/*
 !ios/App/App/public/.gitkeep
 eval/latest-report.json
 eval/latest-report.md
+eval/local-tracks.json

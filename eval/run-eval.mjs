@@ -34,6 +34,7 @@ import {
   DriveSyncManager,
 } from '../www/js/drive-sync.js';
 import {
+  scoreLinear,
   computeHallucinationF1,
   computeWeightedScore,
   compareAgainstBaseline,
@@ -42,6 +43,7 @@ import {
 } from './scoring.mjs';
 import {
   HALLUCINATION_CASES,
+  HOLDOUT_HYGIENE_CASES,
   BLIP_CASES,
   TIMESTAMP_CASES,
 } from './cases.mjs';
@@ -55,6 +57,8 @@ function parseArgs(argv) {
     fast: false,
     updateBaseline: false,
     live: false,
+    liveMode: 'offline',
+    useJudge: true,
     json: false,
     noWrite: false,
     corpusPath: '',
@@ -69,6 +73,8 @@ function parseArgs(argv) {
     if (a === '--fast') opts.fast = true;
     else if (a === '--update-baseline') opts.updateBaseline = true;
     else if (a === '--live') opts.live = true;
+    else if (a === '--live-mode') opts.liveMode = argv[++i] || 'offline';
+    else if (a === '--no-judge') opts.useJudge = false;
     else if (a === '--json') opts.json = true;
     else if (a === '--no-write') opts.noWrite = true;
     else if (a === '--corpus') opts.corpusPath = argv[++i] || '';
@@ -816,10 +822,194 @@ async function evalUiPackagingSuite(fast) {
   };
 }
 
+function ratioToDb(a, b) {
+  return 20 * Math.log10(Math.max(1e-6, a) / Math.max(1e-6, b));
+}
+
+async function evalAcousticHeadroom() {
+  const ffMeta = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'test/fixtures/scrum-261223-farfield.json'), 'utf8'));
+  const ff = loadWavFixture('test/fixtures/scrum-261223-farfield.wav');
+  const msMeta = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'test/fixtures/scrum-261223-multispeaker.json'), 'utf8'));
+  const ms = loadWavFixture('test/fixtures/scrum-261223-multispeaker.wav');
+  const sr = ff.sampleRate;
+  const realSil = ff.samples.subarray(0, Math.floor(2 * sr));
+  const activeSpeech = ff.samples.subarray(Math.floor((ffMeta.activeSpeechRangeSec?.[0] ?? 2.4) * sr));
+  const [sp0, sp1] = ffMeta.speechRangeSec;
+
+  const rawNat = runWorkletOnFloat32('raw-dialogue', ff.samples, sr);
+  const ffNat = runWorkletOnFloat32('far-field', ff.samples, sr);
+  const natDb = Number(ratioToDb(int16SliceRms(ffNat.pcm, sp0, sp1, sr), int16SliceRms(rawNat.pcm, sp0, sp1, sr)).toFixed(2));
+
+  const low10 = new Float32Array(realSil.length + activeSpeech.length);
+  low10.set(realSil, 0);
+  for (let i = 0; i < activeSpeech.length; i++) low10[realSil.length + i] = realSil[i % realSil.length] + activeSpeech[i] * 0.316;
+  const low10Db = Number(ratioToDb(
+    int16SliceRms(runWorkletOnFloat32('far-field', low10, sr).pcm, 2, low10.length / sr, sr),
+    int16SliceRms(runWorkletOnFloat32('raw-dialogue', low10, sr).pcm, 2, low10.length / sr, sr),
+  ).toFixed(2));
+
+  const low15 = new Float32Array(realSil.length + activeSpeech.length);
+  low15.set(realSil, 0);
+  for (let i = 0; i < activeSpeech.length; i++) low15[realSil.length + i] = realSil[i % realSil.length] + activeSpeech[i] * 0.178;
+  const low15Db = Number(ratioToDb(
+    int16SliceRms(runWorkletOnFloat32('far-field', low15, sr).pcm, 2, low15.length / sr, sr),
+    int16SliceRms(runWorkletOnFloat32('raw-dialogue', low15, sr).pcm, 2, low15.length / sr, sr),
+  ).toFixed(2));
+  const gainHeadroom = Number(((scoreLinear(natDb, 6, 26) + scoreLinear(low10Db, 6, 26) + scoreLinear(low15Db, 4, 24)) / 3).toFixed(2));
+
+  const ho = new Float32Array(Math.floor(7.9 * sr));
+  ho.set(realSil, 0);
+  for (let i = 0; i < 2 * sr; i++) ho[2 * sr + i] = Math.max(-0.9, Math.min(0.9, activeSpeech[i] * 12));
+  ho.set(realSil.subarray(0, Math.floor(0.4 * sr)), 4 * sr);
+  ho.set(activeSpeech.subarray(0, Math.floor(3.5 * sr)), Math.floor(4.4 * sr));
+  const hoRaw = runWorkletOnFloat32('raw-dialogue', ho, sr);
+  const hoFf = runWorkletOnFloat32('far-field', ho, sr);
+  const ho250Db = Number(ratioToDb(int16SliceRms(hoFf.pcm, 4.4, 4.65, sr), int16SliceRms(hoRaw.pcm, 4.4, 4.65, sr)).toFixed(2));
+  const ho500Db = Number(ratioToDb(int16SliceRms(hoFf.pcm, 4.4, 4.9, sr), int16SliceRms(hoRaw.pcm, 4.4, 4.9, sr)).toFixed(2));
+  const hoFullDb = Number(ratioToDb(int16SliceRms(hoFf.pcm, 4.4, 7.9, sr), int16SliceRms(hoRaw.pcm, 4.4, 7.9, sr)).toFixed(2));
+  const handoffSpeed = Number(((scoreLinear(ho250Db, 0, 22) + scoreLinear(ho500Db, 4, 24) + scoreLinear(hoFullDb, 8, 26)) / 3).toFixed(2));
+
+  const makeReply = durSec => {
+    const rep = ff.samples.subarray(Math.floor(2.6 * sr), Math.floor((2.6 + durSec) * sr));
+    const sc = new Float32Array(realSil.length + rep.length + sr);
+    sc.set(realSil, 0); sc.set(rep, realSil.length); sc.set(realSil.subarray(0, sr), realSil.length + rep.length);
+    const r = runWorkletOnFloat32('raw-dialogue', sc, sr);
+    const f = runWorkletOnFloat32('far-field', sc, sr);
+    return {
+      db: Number(ratioToDb(int16SliceRms(f.pcm, 2, 2 + durSec, sr), int16SliceRms(r.pcm, 2, 2 + durSec, sr)).toFixed(2)),
+      vadHit: runVadOnInt16(f.pcm, sr).length >= 1,
+    };
+  };
+  const rep350 = makeReply(0.35);
+  const rep200 = makeReply(0.20);
+  const vadRate = ((rep350.vadHit ? 1 : 0) + (rep200.vadHit ? 1 : 0)) * 50;
+  const shortReplyCapture = Number((0.4 * scoreLinear(rep350.db, 4, 24) + 0.3 * scoreLinear(rep200.db, 4, 24) + 0.3 * vadRate).toFixed(2));
+
+  const silLen = Math.floor(2 * sr);
+  const realSil6 = new Float32Array(silLen * 3);
+  for (let r = 0; r < 3; r++) realSil6.set(ff.samples.subarray(0, silLen), r * silLen);
+  const silOut = runWorkletOnFloat32('far-field', realSil6, sr);
+  const silPumpRatio = Number((int16SliceRms(silOut.pcm, 0.5, 5.5, sr) / Math.max(1e-6, ffMeta.silenceRms)).toFixed(3));
+  const beat = new Float32Array(sr * 5);
+  for (let i = 0; i < beat.length; i++) {
+    const t = i / sr;
+    const phase = t % 0.5;
+    const kick = phase < 0.08 ? 0.14 * Math.exp(-phase * 35) * Math.sin(2 * Math.PI * 110 * phase) : 0;
+    const snare = Math.abs(phase - 0.25) < 0.04 ? 0.08 * Math.exp(-Math.abs(phase - 0.25) * 80) * (((i * 1103515245) % 1000) / 500 - 1) : 0;
+    beat[i] = ff.samples[i % silLen] + kick + snare;
+  }
+  const beatOut = runWorkletOnFloat32('far-field', beat, sr);
+  const beatFalse = runVadOnInt16(beatOut.pcm, sr).length;
+  const silFalse = runVadOnInt16(silOut.pcm, sr).length;
+  const noiseImmunity = Number((
+    0.40 * scoreLinear(silPumpRatio, 2.0, 0.8)
+    + 0.30 * Math.max(0, 100 - silFalse * 35)
+    + 0.30 * Math.max(0, 100 - beatFalse * 25)
+  ).toFixed(2));
+
+  const msFf = runWorkletOnFloat32('far-field', ms.samples, sr);
+  const spkRms = msMeta.speakers.map(s => int16SliceRms(msFf.pcm, s.rangeSec[0], s.rangeSec[1], sr));
+  const spkMean = spkRms.reduce((a, b) => a + b, 0) / Math.max(1, spkRms.length);
+  const spkSpread = Math.max(...spkRms) - Math.min(...spkRms);
+  const balanceScore = Number(Math.max(0, Math.min(100, (1 - spkSpread / Math.max(1e-6, spkMean)) * 100)).toFixed(2));
+
+  const burstLen = Math.round(sr * 0.5);
+  const combined = new Float32Array(ff.samples.length + burstLen);
+  for (let i = 0; i < ff.samples.length; i++) combined[i] = ff.samples[i] * 0.125;
+  for (let i = 0; i < burstLen; i++) combined[ff.samples.length + i] = 0.8 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+  const burstPeak = peakAbsInt16(runWorkletOnFloat32('far-field', combined, sr).pcm, ff.samples.length, combined.length);
+  const limiterScore = scoreLinear(burstPeak, 32767, 22000);
+
+  const tone = new Float32Array(Math.floor(1.5 * sr));
+  for (let i = 0; i < tone.length; i++) { const t = i / sr; tone[i] = 0.025 * Math.sin(2 * Math.PI * 500 * t) + 0.015 * Math.sin(2 * Math.PI * 1200 * t); }
+  const corr = Number(maxCrossCorr(tone, runWorkletOnFloat32('far-field', tone, sr).pcm, 256).toFixed(4));
+  const fidelityScore = scoreLinear(corr, 0.70, 0.99);
+  const balanceAndFidelity = Number(((balanceScore + limiterScore + fidelityScore) / 3).toFixed(2));
+
+  const score = Number((
+    gainHeadroom * 0.25
+    + handoffSpeed * 0.20
+    + shortReplyCapture * 0.15
+    + noiseImmunity * 0.20
+    + balanceAndFidelity * 0.20
+  ).toFixed(2));
+
+  return {
+    id: 'acoustic_headroom',
+    name: 'Acoustic Headroom (Hard)',
+    weight: 0.50,
+    score,
+    passed: true,
+    summary: `nat=${natDb}dB -15dB=${low15Db}dB ho250=${ho250Db}dB beatFP=${beatFalse} corr=${corr}`,
+    metrics: {
+      natDb, low10Db, low15Db, ho250Db, ho500Db, hoFullDb,
+      rep350Db: rep350.db, rep200Db: rep200.db, rep200VadHit: rep200.vadHit,
+      silPumpRatio, beatFalse, silFalse, balanceScore, burstPeak, corr,
+      subscores: { gainHeadroom, handoffSpeed, shortReplyCapture, noiseImmunity, balanceAndFidelity },
+    },
+  };
+}
+
+async function evalUnseenHygieneHoldout() {
+  const outcomes = [];
+  const failedIds = [];
+  const fpIds = [];
+  const fnIds = [];
+  for (const c of HOLDOUT_HYGIENE_CASES) {
+    if (c.mode === 'nonspeech') {
+      const cleaned = filterNonSpeechTranscript(c.input);
+      const actualDrop = cleaned === '';
+      let ok = actualDrop === c.expectDrop;
+      if (ok && c.mustContain && !cleaned.includes(c.mustContain)) ok = false;
+      if (ok && c.mustNotMatch && c.mustNotMatch.test(cleaned)) ok = false;
+      if (!ok) {
+        failedIds.push(c.id);
+        if (!c.expectDrop && actualDrop) fpIds.push(c.id);
+        else fnIds.push(c.id);
+      }
+      outcomes.push({ id: c.id, expectedDrop: c.expectDrop, actualDrop, actualKept: !actualDrop && ok, ok });
+    } else {
+      const res = filterTranscriptForSource(c.input, c.source);
+      const actualDrop = res.text === '';
+      let ok = actualDrop === c.expectDrop && res.contaminated === c.expectContaminated;
+      if (ok && c.mustContain && !res.text.includes(c.mustContain)) ok = false;
+      if (ok && c.mustNotMatch && c.mustNotMatch.test(res.text)) ok = false;
+      if (!ok) {
+        failedIds.push(c.id);
+        if (!c.expectDrop && (actualDrop || res.contaminated)) fpIds.push(c.id);
+        else fnIds.push(c.id);
+      }
+      outcomes.push({ id: c.id, expectedDrop: c.expectDrop, actualDrop, actualKept: !actualDrop && ok, ok });
+    }
+  }
+  const f1Stats = computeHallucinationF1(outcomes);
+  const exactPassed = outcomes.filter(o => o.ok).length;
+  const exactRate = outcomes.length > 0 ? exactPassed / outcomes.length : 0;
+  const score = Number((0.5 * f1Stats.f1 * 100 + 0.5 * exactRate * 100).toFixed(2));
+  return {
+    id: 'unseen_hygiene_holdout',
+    name: 'Unseen Hygiene Holdout',
+    weight: 0.50,
+    score,
+    passed: true,
+    summary: `F1=${(f1Stats.f1 * 100).toFixed(1)}% · ${exactPassed}/${outcomes.length} exact · FP=${fpIds.length} FN=${fnIds.length}`,
+    metrics: {
+      precision: f1Stats.precision,
+      recall: f1Stats.recall,
+      f1: f1Stats.f1,
+      exactPassed,
+      total: outcomes.length,
+      failedIds,
+      fpIds,
+      fnIds,
+    },
+  };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const startedAt = Date.now();
-  const dimensions = [
+  const gateChecks = [
     await evalAudioDspFarField(),
     await evalSttHygiene(),
     await evalLivePipeline(),
@@ -828,19 +1018,25 @@ async function main() {
     await evalHistoryStorageExport(),
     await evalDriveSyncSecurity(),
     await evalUiPackagingSuite(opts.fast),
+  ].map(d => ({ id: d.id, name: d.name, passed: d.passed, summary: d.summary, metrics: d.metrics }));
+
+  const capDimensions = [
+    await evalAcousticHeadroom(),
+    await evalUnseenHygieneHoldout(),
   ];
 
-  const overallScore = computeWeightedScore(dimensions);
+  const ciGatePassed = gateChecks.every(c => c.passed);
+  const capOverallScore = computeWeightedScore(capDimensions);
   const mode = opts.live ? 'live' : opts.fast ? 'fast' : 'full';
   const report = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     target: 'ios',
     mode,
     generatedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAt,
-    overallScore,
-    passed: dimensions.every(d => d.passed),
-    dimensions,
+    passed: ciGatePassed,
+    ciGate: { passed: ciGatePassed, checks: gateChecks },
+    capability: { overallScore: capOverallScore, dimensions: capDimensions },
     live: null,
   };
 
@@ -848,7 +1044,7 @@ async function main() {
     const key = process.env.GEMINI_API_KEY || '';
     if (!key) {
       console.error('Live eval skipped: GEMINI_API_KEY is not set.');
-      console.error('Set it in PowerShell: $env:GEMINI_API_KEY="YOUR_KEY"; .\\scripts\\run-eval.ps1 --live');
+      console.error('Set it in PowerShell: $env:GEMINI_API_KEY="YOUR_KEY"; powershell -ExecutionPolicy Bypass -File .\\scripts\\run-eval.ps1 --live');
       process.exitCode = 1;
       return;
     }
@@ -861,6 +1057,8 @@ async function main() {
       source: opts.source,
       target: opts.target,
       ref: opts.ref,
+      liveMode: opts.liveMode,
+      useJudge: opts.useJudge,
     });
   }
 
@@ -869,19 +1067,21 @@ async function main() {
 
   if (opts.updateBaseline) {
     const baseline = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       target: 'ios',
       updatedAt: report.generatedAt,
-      overallScore: report.overallScore,
-      overallMinScore: Math.max(90, Number((report.overallScore - 5).toFixed(2))),
-      overallMaxDrop: 1.5,
-      dimensions: Object.fromEntries(dimensions.map(d => [d.id, {
-        name: d.name,
-        weight: d.weight,
-        score: d.score,
-        minScore: Math.max(85, Number((d.score - 5).toFixed(2))),
-        maxDrop: 2.0,
-      }])),
+      capability: {
+        overallScore: capOverallScore,
+        overallMinScore: Math.max(0, Number((capOverallScore - 5).toFixed(2))),
+        overallMaxDrop: 2.0,
+        dimensions: Object.fromEntries(capDimensions.map(d => [d.id, {
+          name: d.name,
+          weight: d.weight,
+          score: d.score,
+          minScore: Math.max(0, Number((d.score - 5).toFixed(2))),
+          maxDrop: 2.5,
+        }])),
+      },
     };
     fs.mkdirSync(evalDir, { recursive: true });
     fs.writeFileSync(baselinePath, JSON.stringify(baseline, null, 2) + '\n', 'utf8');

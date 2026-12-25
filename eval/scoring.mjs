@@ -41,6 +41,174 @@ export function scoreCer(cer) {
   return Number((Math.max(0, Math.min(1, 1 - Math.min(1, safe))) * 100).toFixed(2));
 }
 
+export function scoreLinear(value, lowBad, highGood) {
+  if (!Number.isFinite(value) || !Number.isFinite(lowBad) || !Number.isFinite(highGood) || lowBad === highGood) {
+    return 0;
+  }
+  const t = (value - lowBad) / (highGood - lowBad);
+  return Number((Math.max(0, Math.min(1, t)) * 100).toFixed(2));
+}
+
+export function computeCharNgramF1(hypothesis, reference, n = 4) {
+  const h = String(hypothesis || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const r = String(reference || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  if (!r.length) return h.length ? 100 : 0;
+  if (!h.length) return 0;
+  const maxN = Math.max(1, Math.min(n, Math.min(h.length, r.length)));
+  let totalF = 0;
+  for (let k = 1; k <= maxN; k++) {
+    const hCounts = new Map();
+    const rCounts = new Map();
+    for (let i = 0; i <= h.length - k; i++) {
+      const g = h.slice(i, i + k);
+      hCounts.set(g, (hCounts.get(g) || 0) + 1);
+    }
+    for (let i = 0; i <= r.length - k; i++) {
+      const g = r.slice(i, i + k);
+      rCounts.set(g, (rCounts.get(g) || 0) + 1);
+    }
+    let overlap = 0;
+    for (const [g, count] of hCounts.entries()) {
+      const rc = rCounts.get(g) || 0;
+      if (rc > 0) overlap += Math.min(count, rc);
+    }
+    const hTotal = Math.max(1, h.length - k + 1);
+    const rTotal = Math.max(1, r.length - k + 1);
+    const prec = overlap / hTotal;
+    const rec = overlap / rTotal;
+    totalF += (prec + rec > 0) ? (2 * prec * rec) / (prec + rec) : 0;
+  }
+  return Number(((totalF / maxN) * 100).toFixed(2));
+}
+
+export function computeTermRecall(text, keyTerms) {
+  if (!Array.isArray(keyTerms) || !keyTerms.length) return 100;
+  const haystack = String(text || '').toLowerCase();
+  if (!haystack.trim()) return 0;
+  let hits = 0;
+  for (const term of keyTerms) {
+    const needle = String(term || '').toLowerCase().trim();
+    if (!needle) continue;
+    const stem = needle.length >= 6 && needle.endsWith('s') ? needle.slice(0, -1) : needle;
+    if (haystack.includes(needle) || haystack.includes(stem)) hits++;
+  }
+  return Number(((hits / keyTerms.length) * 100).toFixed(2));
+}
+
+export function countPrefixChurn(prevText, nextText) {
+  if (!prevText || !nextText) return 0;
+  if (/^(Waiting|Translating|Translation unavailable)/i.test(prevText)) return 0;
+  if (/^(Waiting|Translating|Translation unavailable)/i.test(nextText)) return 0;
+  const p = String(prevText).trim().split(/\s+/).filter(Boolean);
+  const n = String(nextText).trim().split(/\s+/).filter(Boolean);
+  if (p.length < 3 || n.length < 3) return 0;
+  const compareLen = Math.min(p.length - 2, n.length);
+  for (let i = 0; i < compareLen; i++) {
+    if (p[i] !== n[i]) return 1;
+  }
+  return 0;
+}
+
+export function computeDiarizationTurnF1(predictedSegments, referenceTurns, toleranceSec = 2.0) {
+  const segs = Array.isArray(predictedSegments) ? predictedSegments : [];
+  const turns = Array.isArray(referenceTurns) ? referenceTurns : [];
+  const predSpeakers = new Set(segs.map(s => s.speaker).filter(s => Number.isInteger(s)));
+  const detectedSpeakers = predSpeakers.size || (segs.length > 0 ? 1 : 0);
+  const refSpeakers = new Set(turns.map(t => t.speaker).filter(Boolean));
+  const expectedSpeakers = refSpeakers.size || 1;
+
+  if (turns.length === 0) {
+    return { turnF1: 100, precision: 100, recall: 100, detectedSpeakers, expectedSpeakers, score: 100 };
+  }
+  if (expectedSpeakers <= 1) {
+    const score = detectedSpeakers <= 1 ? 100 : detectedSpeakers === 2 ? 80 : Math.max(0, 100 - (detectedSpeakers - 1) * 25);
+    return { turnF1: score, precision: score, recall: 100, detectedSpeakers, expectedSpeakers, score: Number(score.toFixed(2)) };
+  }
+
+  const refBounds = [];
+  for (let i = 1; i < turns.length; i++) {
+    if (turns[i].speaker !== turns[i - 1].speaker) refBounds.push(Number(turns[i].start) || 0);
+  }
+  const predBounds = [];
+  for (let i = 1; i < segs.length; i++) {
+    const prevSpk = Number.isInteger(segs[i - 1].speaker) ? segs[i - 1].speaker : null;
+    const currSpk = Number.isInteger(segs[i].speaker) ? segs[i].speaker : null;
+    if (prevSpk !== null && currSpk !== null && currSpk !== prevSpk) {
+      predBounds.push(Number(segs[i].start) || 0);
+    }
+  }
+
+  let matched = 0;
+  const usedRef = new Set();
+  for (const pb of predBounds) {
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    for (let j = 0; j < refBounds.length; j++) {
+      if (usedRef.has(j)) continue;
+      const dist = Math.abs(pb - refBounds[j]);
+      if (dist <= toleranceSec && dist < bestDist) {
+        bestDist = dist;
+        bestIdx = j;
+      }
+    }
+    if (bestIdx !== -1) {
+      usedRef.add(bestIdx);
+      matched++;
+    }
+  }
+  const prec = predBounds.length > 0 ? matched / predBounds.length : 0;
+  const rec = refBounds.length > 0 ? matched / refBounds.length : 0;
+  const turnF1 = (prec + rec > 0) ? ((2 * prec * rec) / (prec + rec)) * 100 : 0;
+  const countRatio = Math.min(detectedSpeakers, expectedSpeakers) / Math.max(detectedSpeakers, expectedSpeakers, 1);
+  const score = Number((0.6 * turnF1 + 0.4 * countRatio * 100).toFixed(2));
+  return {
+    turnF1: Number(turnF1.toFixed(2)),
+    precision: Number((prec * 100).toFixed(2)),
+    recall: Number((rec * 100).toFixed(2)),
+    detectedSpeakers,
+    expectedSpeakers,
+    score,
+  };
+}
+
+export function computeTimestampMae(predictedSegments, referenceTurns, durationSec = 0) {
+  const segs = Array.isArray(predictedSegments) ? predictedSegments : [];
+  if (!segs.length) return { maeSec: 0, monotonicOk: false, boundsOk: false, score: 0 };
+
+  let monotonicOk = true;
+  let prevStart = -0.01;
+  let maxEnd = 0;
+  for (const seg of segs) {
+    const st = Number(seg.start) || 0;
+    const en = Number(seg.end) || 0;
+    if (st < prevStart - 0.5 || en < st) monotonicOk = false;
+    prevStart = Math.max(prevStart, st);
+    maxEnd = Math.max(maxEnd, en);
+  }
+  const boundsOk = !(durationSec >= 5 && maxEnd > durationSec + 1.5);
+
+  const turns = Array.isArray(referenceTurns) ? referenceTurns : [];
+  let maeSec = 0;
+  if (turns.length > 0) {
+    const firstErr = Math.abs((Number(segs[0].start) || 0) - (Number(turns[0].start) || 0));
+    const lastErr = Math.abs((Number(segs.at(-1).end) || 0) - (Number(turns.at(-1).end) || 0));
+    const errs = [firstErr, lastErr];
+    for (const seg of segs) {
+      let best = Infinity;
+      for (const turn of turns) {
+        best = Math.min(best, Math.abs((Number(seg.start) || 0) - (Number(turn.start) || 0)));
+      }
+      if (Number.isFinite(best)) errs.push(best);
+    }
+    maeSec = Number((errs.reduce((a, b) => a + b, 0) / errs.length).toFixed(2));
+  }
+
+  let score = scoreLinear(maeSec, 6.0, 0.3);
+  if (!monotonicOk) score = Math.max(0, score - 35);
+  if (!boundsOk) score = Math.max(0, score - 40);
+  return { maeSec, monotonicOk, boundsOk, score: Number(score.toFixed(2)) };
+}
+
 const DISALLOWED_KO_SCRIPT_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\u0e00-\u0e7f\u0400-\u04ff\u0900-\u097f\u0600-\u06ff\u0370-\u03ff\u1e00-\u1eff\u0102-\u0103\u0110-\u0111\u0128-\u0129\u0168-\u0169\u01a0-\u01a1\u01af-\u01b0]/g;
 const KO_HALLUCINATION_PHRASES = [
   'que tenemos',
@@ -126,6 +294,68 @@ export function computeWeightedScore(dimensions) {
 }
 
 export function compareAgainstBaseline(report, baseline) {
+  if (report?.capability && Array.isArray(report.capability.dimensions)) {
+    const dimComparisons = {};
+    const regressions = [];
+    const improvements = [];
+    const baseCap = baseline?.capability || {};
+    const baseDims = baseCap.dimensions || {};
+
+    if (report.ciGate && !report.ciGate.passed) {
+      const failedNames = (report.ciGate.checks || []).filter(c => !c.passed).map(c => c.name);
+      regressions.push({
+        id: 'ciGate',
+        name: 'CI Regression Gate',
+        score: null,
+        baseScore: null,
+        delta: null,
+        reasons: [`failed checks: ${failedNames.join(', ')}`],
+      });
+    }
+
+    for (const dim of report.capability.dimensions) {
+      const base = baseDims[dim.id];
+      const baseScore = Number.isFinite(base?.score) ? base.score : null;
+      const minScore = Number.isFinite(base?.minScore) ? base.minScore : 0;
+      const maxDrop = Number.isFinite(base?.maxDrop) ? base.maxDrop : 2.5;
+      const delta = baseScore !== null ? Number((dim.score - baseScore).toFixed(2)) : null;
+      const headroom = Number((100 - dim.score).toFixed(2));
+      const belowFloor = baseScore !== null && dim.score < minScore;
+      const droppedTooMuch = baseScore !== null && (baseScore - dim.score) > maxDrop;
+      const failed = belowFloor || droppedTooMuch;
+
+      const reasons = [];
+      if (belowFloor) reasons.push(`score ${dim.score.toFixed(2)} < floor ${minScore}`);
+      if (droppedTooMuch) reasons.push(`dropped ${(baseScore - dim.score).toFixed(2)} > maxDrop ${maxDrop}`);
+
+      dimComparisons[dim.id] = { baseScore, minScore, maxDrop, delta, headroom, belowFloor, droppedTooMuch, failed, reasons };
+      if (failed) regressions.push({ id: dim.id, name: dim.name, score: dim.score, baseScore, delta, reasons });
+      else if (delta !== null && delta > 0) improvements.push({ id: dim.id, name: dim.name, score: dim.score, baseScore, delta });
+    }
+
+    const baseOverall = Number.isFinite(baseCap.overallScore) ? baseCap.overallScore : null;
+    const overallMinScore = Number.isFinite(baseCap.overallMinScore) ? baseCap.overallMinScore : 0;
+    const overallMaxDrop = Number.isFinite(baseCap.overallMaxDrop) ? baseCap.overallMaxDrop : 2.0;
+    const overallDelta = baseOverall !== null ? Number((report.capability.overallScore - baseOverall).toFixed(2)) : null;
+    if (baseOverall !== null && report.capability.overallScore < overallMinScore) {
+      regressions.push({ id: 'overall', name: 'Overall Capability Score', score: report.capability.overallScore, baseScore: baseOverall, delta: overallDelta, reasons: [`overall ${report.capability.overallScore.toFixed(2)} < floor ${overallMinScore}`] });
+    } else if (baseOverall !== null && (baseOverall - report.capability.overallScore) > overallMaxDrop) {
+      regressions.push({ id: 'overall', name: 'Overall Capability Score', score: report.capability.overallScore, baseScore: baseOverall, delta: overallDelta, reasons: [`overall dropped ${(baseOverall - report.capability.overallScore).toFixed(2)} > maxDrop ${overallMaxDrop}`] });
+    }
+
+    return {
+      schemaVersion: 2,
+      passed: regressions.length === 0 && (report.ciGate ? report.ciGate.passed : true),
+      baseOverall,
+      overallMinScore,
+      overallMaxDrop,
+      overallDelta,
+      regressions,
+      improvements,
+      dimensions: dimComparisons,
+    };
+  }
+
   const dimComparisons = {};
   const regressions = [];
   const improvements = [];
@@ -155,32 +385,14 @@ export function compareAgainstBaseline(report, baseline) {
   const overallMinScore = Number.isFinite(baseline?.overallMinScore) ? baseline.overallMinScore : 92;
   const overallMaxDrop = Number.isFinite(baseline?.overallMaxDrop) ? baseline.overallMaxDrop : 1.0;
   const overallDelta = baseOverall !== null ? Number((report.overallScore - baseOverall).toFixed(2)) : null;
-  const overallBelowFloor = report.overallScore < overallMinScore;
-  const overallDroppedTooMuch = baseOverall !== null && (baseOverall - report.overallScore) > overallMaxDrop;
-
-  if (overallBelowFloor) {
-    regressions.push({
-      id: 'overall',
-      name: 'Overall Polyglot Score',
-      score: report.overallScore,
-      baseScore: baseOverall,
-      delta: overallDelta,
-      reasons: [`overall ${report.overallScore.toFixed(2)} < floor ${overallMinScore}`],
-    });
-  } else if (overallDroppedTooMuch) {
-    regressions.push({
-      id: 'overall',
-      name: 'Overall Polyglot Score',
-      score: report.overallScore,
-      baseScore: baseOverall,
-      delta: overallDelta,
-      reasons: [`overall dropped ${(baseOverall - report.overallScore).toFixed(2)} > maxDrop ${overallMaxDrop}`],
-    });
+  if (report.overallScore < overallMinScore) {
+    regressions.push({ id: 'overall', name: 'Overall Polyglot Score', score: report.overallScore, baseScore: baseOverall, delta: overallDelta, reasons: [`overall ${report.overallScore.toFixed(2)} < floor ${overallMinScore}`] });
+  } else if (baseOverall !== null && (baseOverall - report.overallScore) > overallMaxDrop) {
+    regressions.push({ id: 'overall', name: 'Overall Polyglot Score', score: report.overallScore, baseScore: baseOverall, delta: overallDelta, reasons: [`overall dropped ${(baseOverall - report.overallScore).toFixed(2)} > maxDrop ${overallMaxDrop}`] });
   }
 
-  const passed = regressions.length === 0 && (report.dimensions || []).every(d => d.passed);
   return {
-    passed,
+    passed: regressions.length === 0 && (report.dimensions || []).every(d => d.passed),
     baseOverall,
     overallMinScore,
     overallMaxDrop,
@@ -203,36 +415,74 @@ export function formatConsoleTable(report, comparison = null) {
   const header = `Polyglot Live Evaluation — ${report.target.toUpperCase()} (${report.mode})`;
   lines.push(header);
   lines.push('='.repeat(header.length));
-  lines.push(
-    `${'Dimension'.padEnd(28)} ${'Wt'.padStart(5)} ${'Score'.padStart(7)} ${'Base'.padStart(7)} ${'Delta'.padStart(7)} ${'Status'.padStart(8)}  Summary`,
-  );
-  lines.push('-'.repeat(104));
-  for (const dim of report.dimensions || []) {
-    const cmp = comparison?.dimensions?.[dim.id];
-    const baseStr = cmp?.baseScore != null ? cmp.baseScore.toFixed(1) : '—';
-    const deltaStr = cmp ? formatDelta(cmp.delta) : '—';
-    const status = (cmp ? !cmp.failed : dim.passed) ? 'PASS' : 'FAIL';
-    const wtStr = `${Math.round(dim.weight * 100)}%`;
+
+  if (report.ciGate && report.capability) {
+    const gatePassCount = report.ciGate.checks.filter(c => c.passed).length;
+    lines.push('');
+    lines.push(`PART 1 — CI REGRESSION GATE: ${report.ciGate.passed ? 'PASS' : 'FAIL'} (${gatePassCount}/${report.ciGate.checks.length} suites)`);
+    lines.push('-'.repeat(104));
+    for (const chk of report.ciGate.checks) {
+      lines.push(`  [${chk.passed ? 'PASS' : 'FAIL'}] ${chk.name.padEnd(28)} ${chk.summary || ''}`);
+    }
+
+    lines.push('');
+    lines.push(`PART 2 — CAPABILITY BENCHMARK (continuous 0–100 with real headroom)`);
+    lines.push('-'.repeat(104));
     lines.push(
-      `${dim.name.padEnd(28)} ${wtStr.padStart(5)} ${dim.score.toFixed(1).padStart(7)} ${baseStr.padStart(7)} ${deltaStr.padStart(7)} ${status.padStart(8)}  ${dim.summary || ''}`,
+      `${'Dimension'.padEnd(28)} ${'Wt'.padStart(5)} ${'Score'.padStart(7)} ${'Base'.padStart(7)} ${'Delta'.padStart(7)} ${'Headrm'.padStart(7)} ${'Status'.padStart(7)}  Summary`,
     );
+    lines.push('-'.repeat(104));
+    for (const dim of report.capability.dimensions) {
+      const cmp = comparison?.dimensions?.[dim.id];
+      const baseStr = cmp?.baseScore != null ? cmp.baseScore.toFixed(1) : '—';
+      const deltaStr = cmp ? formatDelta(cmp.delta) : '—';
+      const headroomStr = (100 - dim.score).toFixed(1);
+      const status = (cmp ? !cmp.failed : true) ? 'OK' : 'REG!';
+      const wtStr = `${Math.round(dim.weight * 100)}%`;
+      lines.push(
+        `${dim.name.padEnd(28)} ${wtStr.padStart(5)} ${dim.score.toFixed(1).padStart(7)} ${baseStr.padStart(7)} ${deltaStr.padStart(7)} ${headroomStr.padStart(7)} ${status.padStart(7)}  ${dim.summary || ''}`,
+      );
+    }
+    lines.push('-'.repeat(104));
+    const baseOverallStr = comparison?.baseOverall != null ? comparison.baseOverall.toFixed(1) : '—';
+    const overallDeltaStr = comparison ? formatDelta(comparison.overallDelta) : '—';
+    const overallHeadrm = (100 - report.capability.overallScore).toFixed(1);
+    const overallStatus = comparison ? (comparison.passed ? 'PASS' : 'FAIL') : (report.passed ? 'PASS' : 'FAIL');
+    lines.push(
+      `${'CAPABILITY SCORE'.padEnd(28)} ${'100%'.padStart(5)} ${report.capability.overallScore.toFixed(1).padStart(7)} ${baseOverallStr.padStart(7)} ${overallDeltaStr.padStart(7)} ${overallHeadrm.padStart(7)} ${overallStatus.padStart(7)}  ${report.durationMs} ms`,
+    );
+
+    const holdout = report.capability.dimensions.find(d => d.id === 'unseen_hygiene_holdout');
+    if (holdout?.metrics?.failedIds?.length) {
+      lines.push(`  Holdout misses (${holdout.metrics.failedIds.length}): ${holdout.metrics.failedIds.join(', ')}`);
+    }
+  } else {
+    lines.push(
+      `${'Dimension'.padEnd(28)} ${'Wt'.padStart(5)} ${'Score'.padStart(7)} ${'Base'.padStart(7)} ${'Delta'.padStart(7)} ${'Status'.padStart(8)}  Summary`,
+    );
+    lines.push('-'.repeat(104));
+    for (const dim of report.dimensions || []) {
+      const cmp = comparison?.dimensions?.[dim.id];
+      const baseStr = cmp?.baseScore != null ? cmp.baseScore.toFixed(1) : '—';
+      const deltaStr = cmp ? formatDelta(cmp.delta) : '—';
+      const status = (cmp ? !cmp.failed : dim.passed) ? 'PASS' : 'FAIL';
+      lines.push(`${dim.name.padEnd(28)} ${`${Math.round(dim.weight * 100)}%`.padStart(5)} ${dim.score.toFixed(1).padStart(7)} ${baseStr.padStart(7)} ${deltaStr.padStart(7)} ${status.padStart(8)}  ${dim.summary || ''}`);
+    }
   }
-  lines.push('-'.repeat(104));
-  const baseOverallStr = comparison?.baseOverall != null ? comparison.baseOverall.toFixed(1) : '—';
-  const overallDeltaStr = comparison ? formatDelta(comparison.overallDelta) : '—';
-  const overallStatus = comparison ? (comparison.passed ? 'PASS' : 'FAIL') : (report.passed ? 'PASS' : 'FAIL');
-  lines.push(
-    `${'OVERALL SCORE'.padEnd(28)} ${'100%'.padStart(5)} ${report.overallScore.toFixed(1).padStart(7)} ${baseOverallStr.padStart(7)} ${overallDeltaStr.padStart(7)} ${overallStatus.padStart(8)}  ${report.durationMs} ms`,
-  );
 
   if (report.live) {
     lines.push('');
-    lines.push(`Live Real-Audio AI Eval — Overall: ${report.live.overallScore.toFixed(1)} | Avg CER: ${(report.live.avgCer * 100).toFixed(1)}% | Avg Purity: ${report.live.avgPurity.toFixed(1)}% | Avg RTF: ${report.live.avgRtf}x`);
+    lines.push(`PART 3 — LIVE REAL-AUDIO AI CAPABILITY (${report.live.liveMode || 'offline'}) — Score: ${report.live.overallScore.toFixed(1)} | Avg CER: ${(report.live.avgCer * 100).toFixed(1)}% | Purity: ${report.live.avgPurity.toFixed(1)}% | RTF: ${report.live.avgRtf}x`);
+    lines.push('-'.repeat(104));
+    for (const dim of report.live.dimensions || []) {
+      lines.push(`  ${dim.name.padEnd(28)} ${dim.score.toFixed(1).padStart(6)} / 100  (headroom ${(100 - dim.score).toFixed(1)})  ${dim.summary || ''}`);
+    }
     lines.push('-'.repeat(104));
     for (const tr of report.live.tracks || []) {
-      const cerStr = tr.cer !== null ? `${(tr.cer * 100).toFixed(1)}%` : 'n/a';
+      const cerStr = tr.cer !== null && tr.cer !== undefined ? `${(tr.cer * 100).toFixed(1)}%` : 'n/a';
+      const liveCerStr = tr.liveCer !== null && tr.liveCer !== undefined ? `${(tr.liveCer * 100).toFixed(1)}%` : '—';
       lines.push(
-        `  ${tr.id.padEnd(26)} score=${tr.trackScore.toFixed(1).padStart(5)}  CER=${cerStr.padStart(6)}  purity=${tr.purityScore.toFixed(1)}%  spk=${tr.detectedSpeakers}/${tr.expectedSpeakers || '?'}  RTF=${tr.rtf}x  sum=${tr.summaryStatus}`,
+        `  ${tr.id.padEnd(26)} score=${tr.trackScore.toFixed(1).padStart(5)}  offCER=${cerStr.padStart(6)}  liveCER=${liveCerStr.padStart(6)}  trans=${(tr.translationScore ?? 0).toFixed(0).padStart(3)}  sum=${(tr.summaryScore ?? 0).toFixed(0).padStart(3)}  RTF=${tr.rtf}x`,
       );
     }
   }
@@ -254,28 +504,41 @@ export function formatMarkdownReport(report, comparison = null) {
     '',
     `- **Generated:** ${report.generatedAt}`,
     `- **Mode:** \`${report.mode}\``,
-    `- **Overall Score:** **${report.overallScore.toFixed(2)} / 100** (${overallStatus})`,
+    `- **Status:** **${overallStatus}**`,
     `- **Duration:** ${report.durationMs} ms`,
-    '',
-    '| Dimension | Weight | Score | Baseline | Delta | Status | Summary |',
-    '| --- | ---: | ---: | ---: | ---: | :---: | --- |',
   ];
-  for (const dim of report.dimensions || []) {
-    const cmp = comparison?.dimensions?.[dim.id];
-    const baseStr = cmp?.baseScore != null ? cmp.baseScore.toFixed(2) : '—';
-    const deltaStr = cmp ? formatDelta(cmp.delta) : '—';
-    const status = (cmp ? !cmp.failed : dim.passed) ? 'PASS' : 'FAIL';
-    lines.push(`| ${dim.name} | ${Math.round(dim.weight * 100)}% | ${dim.score.toFixed(2)} | ${baseStr} | ${deltaStr} | ${status} | ${dim.summary || ''} |`);
+
+  if (report.ciGate && report.capability) {
+    const gatePassCount = report.ciGate.checks.filter(c => c.passed).length;
+    lines.push(`- **CI Regression Gate:** **${report.ciGate.passed ? 'PASS' : 'FAIL'}** (${gatePassCount}/${report.ciGate.checks.length})`);
+    lines.push(`- **Capability Score:** **${report.capability.overallScore.toFixed(2)} / 100** (headroom: **${(100 - report.capability.overallScore).toFixed(2)}**)`);
+    lines.push('', '## Part 1 — CI Regression Gate (PASS / FAIL)', '', '| Suite | Status | Summary |', '| --- | :---: | --- |');
+    for (const chk of report.ciGate.checks) {
+      lines.push(`| ${chk.name} | ${chk.passed ? 'PASS' : 'FAIL'} | ${chk.summary || ''} |`);
+    }
+    lines.push('', '## Part 2 — Capability Benchmark (Continuous 0–100)', '', '| Dimension | Weight | Score | Baseline | Delta | Headroom | Status | Summary |', '| --- | ---: | ---: | ---: | ---: | ---: | :---: | --- |');
+    for (const dim of report.capability.dimensions) {
+      const cmp = comparison?.dimensions?.[dim.id];
+      const baseStr = cmp?.baseScore != null ? cmp.baseScore.toFixed(2) : '—';
+      const deltaStr = cmp ? formatDelta(cmp.delta) : '—';
+      const status = (cmp ? !cmp.failed : true) ? 'OK' : 'REG';
+      lines.push(`| ${dim.name} | ${Math.round(dim.weight * 100)}% | ${dim.score.toFixed(2)} | ${baseStr} | ${deltaStr} | ${(100 - dim.score).toFixed(2)} | ${status} | ${dim.summary || ''} |`);
+    }
+    const holdout = report.capability.dimensions.find(d => d.id === 'unseen_hygiene_holdout');
+    if (holdout?.metrics?.failedIds?.length) {
+      lines.push('', `> **Unseen holdout misses (${holdout.metrics.failedIds.length}):** \`${holdout.metrics.failedIds.join('`, `')}\``);
+    }
   }
 
   if (report.live) {
-    lines.push('', '## Live Real-Audio AI Eval', '');
-    lines.push(`- **Live Overall Score:** **${report.live.overallScore.toFixed(2)} / 100**`);
+    lines.push('', `## Part 3 — Live Real-Audio AI Capability (\`${report.live.liveMode || 'offline'}\`)`, '');
+    lines.push(`- **Live Capability Score:** **${report.live.overallScore.toFixed(2)} / 100**`);
     lines.push(`- **Avg CER:** ${(report.live.avgCer * 100).toFixed(2)}% | **Avg Purity:** ${report.live.avgPurity.toFixed(2)}% | **Avg RTF:** ${report.live.avgRtf}x`);
-    lines.push('', '| Track | Score | CER | Purity | Diarization | Timestamps | Intro Rej. | Translation | Summary | RTF |', '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |');
+    lines.push('', '| Track | Score | Off CER | Live CER | Purity | Diar F1 | TS MAE | Trans | Summary | RTF |', '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
     for (const tr of report.live.tracks || []) {
-      const cerStr = tr.cer !== null ? `${(tr.cer * 100).toFixed(1)}%` : 'n/a';
-      lines.push(`| ${tr.id} | ${tr.trackScore.toFixed(1)} | ${cerStr} | ${tr.purityScore.toFixed(1)} | ${tr.diarizationScore.toFixed(0)} | ${tr.timestampScore.toFixed(0)} | ${tr.introRejectionScore.toFixed(0)} | ${tr.translationScore.toFixed(0)} | ${tr.summaryStatus} (${tr.summaryScore.toFixed(0)}) | ${tr.rtf}x |`);
+      const cerStr = tr.cer !== null && tr.cer !== undefined ? `${(tr.cer * 100).toFixed(1)}%` : 'n/a';
+      const liveCerStr = tr.liveCer !== null && tr.liveCer !== undefined ? `${(tr.liveCer * 100).toFixed(1)}%` : '—';
+      lines.push(`| ${tr.id} | ${tr.trackScore.toFixed(1)} | ${cerStr} | ${liveCerStr} | ${tr.purityScore.toFixed(1)} | ${(tr.diarizationScore ?? 0).toFixed(0)} | ${tr.timestampMaeSec ?? 0}s | ${(tr.translationScore ?? 0).toFixed(0)} | ${(tr.summaryScore ?? 0).toFixed(0)} | ${tr.rtf}x |`);
     }
   }
 

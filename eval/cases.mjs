@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { TRACK_REFERENCES } from './references.mjs';
 
 // 28 real-world STT hygiene & hallucination benchmark cases:
 // 18 drop/strip cases sourced from Scrum_261223_-script.txt and conv-1798191395802-74ed,
@@ -335,6 +336,57 @@ export const TIMESTAMP_CASES = [
   },
 ];
 
+// 24 unseen adversarial holdout cases NOT used to tune www/js/core.js filters.
+// Do NOT hand-patch regexes to memorize these — use them to measure real generalization!
+export const HOLDOUT_HYGIENE_CASES = [
+  // 6 Loanword / accented-name false-positive traps (must KEEP)
+  { id: 'holdout-ko-cafe-espresso', mode: 'source', source: 'ko', input: '도쿄 시부야에서 오마카세 먹고 café에서 espresso 마셨어.', expectDrop: false, expectContaminated: false, mustContain: 'café' },
+  { id: 'holdout-ko-resume-naive', mode: 'source', source: 'ko', input: '오늘 résumé 업데이트하고 naïve 구현 대신 memoization 쓸게요.', expectDrop: false, expectContaminated: false, mustContain: 'résumé' },
+  { id: 'holdout-ko-jose-facade', mode: 'source', source: 'ko', input: 'José 님이 PR 리뷰해 주셨고 façade 패턴으로 리팩토링했어요.', expectDrop: false, expectContaminated: false, mustContain: 'José' },
+  { id: 'holdout-ko-buenos-dejavu', mode: 'source', source: 'ko', input: 'Buenos Aires 지사랑 sync 잡았고 déjà vu 느낌이네요.', expectDrop: false, expectContaminated: false, mustContain: 'déjà vu' },
+  { id: 'holdout-ko-tech-stack', mode: 'source', source: 'ko', input: '우리 팀은 PostgreSQL, GraphQL, Nginx, gRPC 다 써요.', expectDrop: false, expectContaminated: false, mustContain: 'PostgreSQL' },
+  { id: 'holdout-ko-cest-la-vie', mode: 'source', source: 'ko', input: '그냥 C’est la vie라고 웃고 넘어갔어요.', expectDrop: false, expectContaminated: false, mustContain: 'C’est la vie' },
+
+  // 4 Natural repetition & short reply traps (must KEEP)
+  { id: 'holdout-ko-natural-repeat', mode: 'source', source: 'ko', input: '네, 네, 네, 알겠습니다.', expectDrop: false, expectContaminated: false, mustContain: '알겠습니다' },
+  { id: 'holdout-en-natural-repeat', mode: 'source', source: 'en', input: 'wait, wait, wait, hold on!', expectDrop: false, expectContaminated: false, mustContain: 'hold on' },
+  { id: 'holdout-ko-mic-check', mode: 'source', source: 'ko', input: '아, 아, 마이크 테스트입니다.', expectDrop: false, expectContaminated: false, mustContain: '마이크 테스트입니다' },
+  { id: 'holdout-ko-short-agree', mode: 'source', source: 'ko', input: '맞아요.', expectDrop: false, expectContaminated: false, mustContain: '맞아요' },
+
+  // 2 Auto-detect code-switching cases (must KEEP)
+  { id: 'holdout-auto-vi-en', mode: 'source', source: 'auto', input: 'Hôm nay mình có meeting với team ở Seoul về AI agent.', expectDrop: false, expectContaminated: false, mustContain: 'meeting' },
+  { id: 'holdout-auto-ja-en', mode: 'source', source: 'auto', input: '今日はAPIのテストをします。', expectDrop: false, expectContaminated: false, mustContain: 'API' },
+
+  // 6 Subtle outro / subtitle / lyrics hallucinations (must DROP in locked ko)
+  { id: 'holdout-ko-yt-outro-1', mode: 'source', source: 'ko', input: '시청해 주셔서 감사합니다.', expectDrop: true, expectContaminated: true },
+  { id: 'holdout-ko-yt-outro-2', mode: 'source', source: 'ko', input: '구독과 좋아요 부탁드립니다.', expectDrop: true, expectContaminated: true },
+  { id: 'holdout-ko-en-watching', mode: 'source', source: 'ko', input: 'Thank you for watching.', expectDrop: true, expectContaminated: true },
+  { id: 'holdout-ko-subtitles-by', mode: 'source', source: 'ko', input: 'Subtitles by Amara.org', expectDrop: true, expectContaminated: true },
+  { id: 'holdout-ko-news-halluc', mode: 'source', source: 'ko', input: 'MBC 뉴스 이덕영입니다.', expectDrop: true, expectContaminated: true },
+  { id: 'holdout-ko-xmas-lyrics', mode: 'source', source: 'ko', input: '♪ All I want for Christmas is you ♪', expectDrop: true, expectContaminated: true },
+
+  // 4 Unseen foreign-language bleed cases (locked ko)
+  { id: 'holdout-ko-pt-bleed', mode: 'source', source: 'ko', input: 'Então, vamos começar 이제 시작할게요', expectDrop: false, expectContaminated: true, mustContain: '이제 시작할게요', mustNotMatch: /Então|começar/i },
+  { id: 'holdout-ko-de-bleed', mode: 'source', source: 'ko', input: 'Genau, das ist richtig', expectDrop: true, expectContaminated: true },
+  { id: 'holdout-ko-zh-bleed', mode: 'source', source: 'ko', input: '我觉得今天我们可以 시작해 볼까요', expectDrop: false, expectContaminated: true, mustContain: '시작해 볼까요', mustNotMatch: /我觉得|今天/ },
+  { id: 'holdout-ko-ar-bleed', mode: 'source', source: 'ko', input: 'مرحبا بكم في البرنامج', expectDrop: true, expectContaminated: true },
+
+  // 2 Subtle non-speech / singing fillers (must DROP)
+  { id: 'holdout-ns-bg-inaudible', mode: 'nonspeech', source: 'ko', input: '(background music playing) [inaudible]', expectDrop: true, expectContaminated: false },
+  { id: 'holdout-ns-hum-filler', mode: 'nonspeech', source: 'ko', input: 'Mmm hmm hmm hmm', expectDrop: true, expectContaminated: false },
+];
+
+function enrichTrack(track) {
+  const ref = TRACK_REFERENCES[track.id];
+  return {
+    ...track,
+    referenceTranslation: track.referenceTranslation || ref?.referenceTranslation || '',
+    keyTerms: Array.isArray(track.keyTerms) && track.keyTerms.length ? track.keyTerms : (ref?.keyTerms || []),
+    keyFacts: Array.isArray(track.keyFacts) && track.keyFacts.length ? track.keyFacts : (ref?.keyFacts || []),
+    turns: Array.isArray(track.turns) ? track.turns : [],
+  };
+}
+
 export function discoverLiveTracks(rootDir, opts = {}) {
   const tracks = [];
   const seenIds = new Set();
@@ -342,7 +394,7 @@ export function discoverLiveTracks(rootDir, opts = {}) {
     if (!track || !track.wavPath || !fs.existsSync(track.wavPath)) return;
     if (seenIds.has(track.id)) return;
     seenIds.add(track.id);
-    tracks.push(track);
+    tracks.push(enrichTrack(track));
   };
 
   if (opts.audioPath) {
@@ -374,6 +426,12 @@ export function discoverLiveTracks(rootDir, opts = {}) {
       groundTruth: meta.transcriptHint || '',
       expectedSpeakers: 1,
       noiseIntroSec: Array.isArray(meta.silenceRangeSec) ? Number(meta.silenceRangeSec[1]) || 0 : 0,
+      turns: [{
+        start: Array.isArray(meta.activeSpeechRangeSec) ? Number(meta.activeSpeechRangeSec[0]) || 2.4 : 2.4,
+        end: Number(meta.durationSec) || 9.5,
+        speaker: 'SPK_1',
+        text: meta.transcriptHint || '',
+      }],
     });
   }
 
@@ -384,6 +442,14 @@ export function discoverLiveTracks(rootDir, opts = {}) {
     const spkCount = Number(meta.expectedSpeakers) || (Array.isArray(meta.speakers) ? meta.speakers.length : 0);
     const refText = meta.transcriptHint
       || (Array.isArray(meta.speakers) ? meta.speakers.map(s => s.transcript || '').filter(Boolean).join(' ') : '');
+    const turns = Array.isArray(meta.speakers)
+      ? meta.speakers.map(s => ({
+        start: Number(s.rangeSec?.[0]) || 0,
+        end: Number(s.rangeSec?.[1]) || 0,
+        speaker: s.id || 'SPK',
+        text: s.transcript || '',
+      }))
+      : [];
     pushTrack({
       id: 'scrum-261223-multispeaker',
       title: 'Scrum 261223 3-speaker excerpt',
@@ -393,6 +459,7 @@ export function discoverLiveTracks(rootDir, opts = {}) {
       groundTruth: refText,
       expectedSpeakers: spkCount,
       noiseIntroSec: Array.isArray(meta.silenceRangeSec) ? Number(meta.silenceRangeSec[1]) || 0 : 0,
+      turns,
     });
   }
 
@@ -417,9 +484,36 @@ export function discoverLiveTracks(rootDir, opts = {}) {
           groundTruth: entry.groundTruth || '',
           expectedSpeakers: uniqueSpeakers.size || 1,
           noiseIntroSec: Number(entry.noiseIntroSec) || 0,
+          turns: Array.isArray(entry.turns) ? entry.turns : [],
         });
       }
     }
+  }
+
+  // Optional gitignored local private stress tracks (eval/local-tracks.json)
+  const localTracksPath = path.join(rootDir, 'eval', 'local-tracks.json');
+  if (fs.existsSync(localTracksPath)) {
+    try {
+      const localEntries = JSON.parse(fs.readFileSync(localTracksPath, 'utf8'));
+      if (Array.isArray(localEntries)) {
+        for (const entry of localEntries) {
+          pushTrack({
+            id: entry.id,
+            title: entry.title || entry.id,
+            wavPath: entry.wavPath ? path.resolve(rootDir, entry.wavPath) : '',
+            source: entry.source || 'auto',
+            durationSec: Number(entry.durationSec) || 0,
+            groundTruth: entry.groundTruth || '',
+            referenceTranslation: entry.referenceTranslation || '',
+            keyTerms: Array.isArray(entry.keyTerms) ? entry.keyTerms : [],
+            keyFacts: Array.isArray(entry.keyFacts) ? entry.keyFacts : [],
+            expectedSpeakers: Number(entry.expectedSpeakers) || 0,
+            noiseIntroSec: Number(entry.noiseIntroSec) || 0,
+            turns: Array.isArray(entry.turns) ? entry.turns : [],
+          });
+        }
+      }
+    } catch { /* ignore malformed local-tracks.json */ }
   }
 
   const filterList = Array.isArray(opts.trackFilter)
