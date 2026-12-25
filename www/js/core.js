@@ -950,7 +950,6 @@ async function translate({ text, target, source = 'auto', context = [], recentCh
       if (!timeoutError) timeoutError = makeTimeoutError('Translation timed out. Please retry.', 600);
       attemptController.abort(timeoutError);
     }, timeoutMs);
-    totalTimer.unref?.();
   }
   if (effectiveFirstByteMs > 0) {
     firstByteTimer = setTimeout(() => {
@@ -960,7 +959,6 @@ async function translate({ text, target, source = 'auto', context = [], recentCh
       attemptController.abort(fbErr);
       firstByteReject?.(fbErr);
     }, effectiveFirstByteMs);
-    firstByteTimer.unref?.();
   }
 
   let result = '';
