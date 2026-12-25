@@ -8,3 +8,5 @@ ios/App/build/
 ios/App/DerivedData/
 ios/App/App/public/*
 !ios/App/App/public/.gitkeep
+eval/latest-report.json
+eval/latest-report.md

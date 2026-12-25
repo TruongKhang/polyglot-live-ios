@@ -1,0 +1,46 @@
+name: Polyglot Live Evaluation
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  full-app-eval:
+    name: Full-App Evaluation (8 Dimensions)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run syntax & JSON checks
+        run: npm run check
+
+      - name: Run 8-dimension eval with baseline regression gate
+        run: node eval/run-eval.mjs
+
+      - name: Publish scorecard to job summary
+        if: always()
+        run: |
+          if [ -f eval/latest-report.md ]; then
+            cat eval/latest-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload evaluation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyglot-eval-report
+          path: |
+            eval/latest-report.md
+            eval/latest-report.json
+          if-no-files-found: warn

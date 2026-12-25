@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "target": "ios",
+  "updatedAt": "2026-12-25T10:26:44.473Z",
+  "overallScore": 100,
+  "overallMinScore": 95,
+  "overallMaxDrop": 1.5,
+  "dimensions": {
+    "audio_dsp_farfield": {
+      "name": "Audio DSP & Far-Field",
+      "weight": 0.15,
+      "score": 100,
+      "minScore": 95,
+      "maxDrop": 2
+    },
+    "stt_hygiene": {
+      "name": "STT Hygiene & Anti-Halluc.",
+      "weight": 0.15,
+      "score": 100,
+      "minScore": 95,
+      "maxDrop": 2
+    },
+    "live_pipeline": {
+      "name": "Live Streaming Pipeline",
+      "weight": 0.15,
+      "score": 100,
+      "minScore": 95,
+      "maxDrop": 2
+    },
+    "offline_refinement": {
+      "name": "Offline Refinement (2-Stage)",
+      "weight": 0.15,
+      "score": 100,
+      "minScore": 95,
+      "maxDrop": 2
+    },
+    "summarization": {
+      "name": "Multi-Level Summarization",
+      "weight": 0.1,
+      "score": 100,
+      "minScore": 95,
+      "maxDrop": 2
+    },
+    "history_storage_export": {
+      "name": "History, Audio & Export",
+      "weight": 0.1,
+      "score": 100,
+      "minScore": 95,
+      "maxDrop": 2
+    },
+    "drive_sync_security": {
+      "name": "Drive Sync & Security",
+      "weight": 0.1,
+      "score": 100,
+      "minScore": 95,
+      "maxDrop": 2
+    },
+    "ui_packaging_suite": {
+      "name": "UI, Viewports & Full Suite",
+      "weight": 0.1,
+      "score": 100,
+      "minScore": 95,
+      "maxDrop": 2
+    }
+  }
+}

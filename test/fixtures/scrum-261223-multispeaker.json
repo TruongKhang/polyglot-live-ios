@@ -4,6 +4,8 @@
   "sampleRate": 16000,
   "channels": 1,
   "durationSec": 10.2,
+  "expectedSpeakers": 3,
+  "transcriptHint": "예시가 적혀져 있어 가지고 지금 프로젝트를 진행하면서 어 저는 솔직히 말씀드리면",
   "silenceRangeSec": [
     0,
     1.5
@@ -20,7 +22,8 @@
         1.5,
         4
       ],
-      "rms": 0.014942
+      "rms": 0.014942,
+      "transcript": "예시가 적혀져 있어 가지고"
     },
     {
       "id": "ENG_B",
@@ -32,7 +35,8 @@
         4.6,
         7.1
       ],
-      "rms": 0.009276
+      "rms": 0.009276,
+      "transcript": "지금 프로젝트를 진행하면서"
     },
     {
       "id": "ENG_C",
@@ -44,7 +48,8 @@
         7.7,
         10.2
       ],
-      "rms": 0.014196
+      "rms": 0.014196,
+      "transcript": "어 저는 솔직히 말씀드리면"
     }
   ]
 }

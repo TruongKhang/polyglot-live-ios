@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 const root = path.resolve(import.meta.dirname, '..');
 
 let checkedJs = 0;
-for (const directory of ['www', 'scripts', 'test']) {
+for (const directory of ['www', 'scripts', 'test', 'eval']) {
   const dirPath = path.join(root, directory);
   if (!fs.existsSync(dirPath)) continue;
   const entries = fs.readdirSync(dirPath, { recursive: true });
@@ -27,6 +27,7 @@ const jsonCandidates = [
   'capacitor.config.json',
   'www/manifest.webmanifest',
   'ios/App/App/capacitor.config.json',
+  'eval/baseline.json',
 ];
 
 let checkedJson = 0;
