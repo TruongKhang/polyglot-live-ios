@@ -38,6 +38,7 @@ import {
   computeHallucinationF1,
   computeWeightedScore,
   compareAgainstBaseline,
+  validateBaselineRatchet,
   formatConsoleTable,
   formatMarkdownReport,
 } from './scoring.mjs';
@@ -56,6 +57,10 @@ function parseArgs(argv) {
   const opts = {
     fast: false,
     updateBaseline: false,
+    strict: false,
+    force: false,
+    baselinePath: '',
+    verifyPrBaselinePath: '',
     live: false,
     liveMode: 'offline',
     useJudge: true,
@@ -72,6 +77,10 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--fast') opts.fast = true;
     else if (a === '--update-baseline') opts.updateBaseline = true;
+    else if (a === '--strict') opts.strict = true;
+    else if (a === '--force') opts.force = true;
+    else if (a === '--baseline') opts.baselinePath = argv[++i] || '';
+    else if (a === '--verify-pr-baseline') opts.verifyPrBaselinePath = argv[++i] || '';
     else if (a === '--live') opts.live = true;
     else if (a === '--live-mode') opts.liveMode = argv[++i] || 'offline';
     else if (a === '--no-judge') opts.useJudge = false;
@@ -1063,34 +1072,97 @@ async function main() {
   }
 
   const evalDir = path.join(ROOT_DIR, 'eval');
-  const baselinePath = path.join(evalDir, 'baseline.json');
+  const defaultBaselinePath = path.join(evalDir, 'baseline.json');
+  const baselinePath = opts.baselinePath ? path.resolve(ROOT_DIR, opts.baselinePath) : defaultBaselinePath;
+
+  if (opts.baselinePath && !fs.existsSync(baselinePath)) {
+    console.error(`Baseline file not found: ${baselinePath}`);
+    process.exitCode = 1;
+    return;
+  }
 
   if (opts.updateBaseline) {
+    if (!opts.force) {
+      if (!ciGatePassed) {
+        console.error('Refusing to update baseline while CI Regression Gate is FAIL (use --force to override).');
+        process.exitCode = 1;
+        return;
+      }
+      if (fs.existsSync(defaultBaselinePath)) {
+        const existingBaseline = JSON.parse(fs.readFileSync(defaultBaselinePath, 'utf8'));
+        const existingCmp = compareAgainstBaseline(report, existingBaseline, { strict: true });
+        if (!existingCmp.passed) {
+          console.error('Refusing to lower eval/baseline.json (use --force to override):');
+          for (const reg of existingCmp.regressions) {
+            console.error(`  - ${reg.name}: ${reg.reasons.join('; ')}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+      }
+    }
     const baseline = {
       schemaVersion: 2,
       target: 'ios',
       updatedAt: report.generatedAt,
       capability: {
         overallScore: capOverallScore,
-        overallMinScore: Math.max(0, Number((capOverallScore - 5).toFixed(2))),
-        overallMaxDrop: 2.0,
+        overallMinScore: capOverallScore,
+        overallMaxDrop: 0,
         dimensions: Object.fromEntries(capDimensions.map(d => [d.id, {
           name: d.name,
           weight: d.weight,
           score: d.score,
-          minScore: Math.max(0, Number((d.score - 5).toFixed(2))),
-          maxDrop: 2.5,
+          minScore: d.score,
+          maxDrop: 0,
         }])),
       },
     };
     fs.mkdirSync(evalDir, { recursive: true });
-    fs.writeFileSync(baselinePath, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(defaultBaselinePath, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
   }
 
   const baseline = (!opts.updateBaseline && fs.existsSync(baselinePath))
     ? JSON.parse(fs.readFileSync(baselinePath, 'utf8'))
     : null;
-  const comparison = baseline ? compareAgainstBaseline(report, baseline) : null;
+  let comparison = baseline ? compareAgainstBaseline(report, baseline, { strict: opts.strict }) : null;
+
+  if (opts.verifyPrBaselinePath) {
+    const prBaselineFull = path.resolve(ROOT_DIR, opts.verifyPrBaselinePath);
+    if (!comparison) {
+      comparison = {
+        schemaVersion: 2,
+        strict: opts.strict,
+        passed: ciGatePassed,
+        baseOverall: null,
+        overallMinScore: 0,
+        overallMaxDrop: opts.strict ? 0 : 2.0,
+        overallDelta: null,
+        regressions: [],
+        improvements: [],
+        dimensions: {},
+      };
+    }
+    let audit;
+    if (!fs.existsSync(prBaselineFull)) {
+      audit = { passed: false, issues: [`PR baseline file not found: ${opts.verifyPrBaselinePath}`] };
+    } else {
+      const prBaseline = JSON.parse(fs.readFileSync(prBaselineFull, 'utf8'));
+      audit = validateBaselineRatchet(report, prBaseline, baseline);
+    }
+    comparison.baselineAudit = audit;
+    if (!audit.passed) {
+      comparison.regressions.push({
+        id: 'baseline_integrity',
+        name: 'Baseline File Integrity',
+        score: null,
+        baseScore: null,
+        delta: null,
+        reasons: audit.issues,
+      });
+      comparison.passed = false;
+    }
+  }
 
   if (!opts.noWrite) {
     fs.mkdirSync(evalDir, { recursive: true });
