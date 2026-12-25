@@ -9,9 +9,10 @@
   "scripts": {
     "check": "node scripts/check.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:unit": "node --test test/core.test.mjs test/audio.test.mjs test/persistence-security.test.mjs test/ios-packaging.test.mjs test/eval.test.mjs",
+    "test:unit": "node --test test/core.test.mjs test/audio.test.mjs test/persistence-security.test.mjs test/drive-sync.test.mjs test/ios-packaging.test.mjs test/eval.test.mjs",
     "test:ui": "node --test test/ui-workflow.test.mjs test/ui-viewport.test.mjs",
     "eval": "node eval/run-eval.mjs",
+    "eval:strict": "node eval/run-eval.mjs --strict",
     "eval:fast": "node eval/run-eval.mjs --fast",
     "eval:live": "node eval/run-eval.mjs --live"
   },
