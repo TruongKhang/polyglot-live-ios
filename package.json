@@ -4,7 +4,7 @@
   "description": "Real-time multilingual conversation captions translated with Google Gemini for iOS.",
   "type": "module",
   "author": "Polyglot Live",
-  "license": "MIT",
+  "license": "BUSL-1.1",
   "private": true,
   "scripts": {
     "check": "node scripts/check.mjs",
