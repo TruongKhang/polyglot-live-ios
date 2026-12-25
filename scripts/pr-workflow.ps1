@@ -100,7 +100,7 @@ switch ($Action) {
     }
     git push -u origin $current
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $prUrl = "https://github.com/TruongKhang/polyglot-live-ios/compare/main...$current?expand=1"
+    $prUrl = "https://github.com/TruongKhang/polyglot-live-ios/compare/main...${current}?expand=1"
     Write-Host ''
     Write-Host "Branch '$current' pushed to origin." -ForegroundColor Green
     Write-Host "Open Pull Request: $prUrl" -ForegroundColor Yellow
