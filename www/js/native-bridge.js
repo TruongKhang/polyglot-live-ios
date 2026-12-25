@@ -12,6 +12,7 @@ import {
   normalizeSettings,
   exportTranscript,
   summarizeConversation,
+  transcribeAudioOffline,
   TranslationQueue,
   translate,
   bytesToBase64,
@@ -20,7 +21,11 @@ import {
 } from './core.js';
 import { SpeechSession } from './speech.js';
 import { HistoryStore } from './history.js';
+import { AudioStore, SessionAudioRecorder } from './audio-store.js';
 import { EncryptedKeyStore } from './security.js';
+
+const MAX_IMPORT_AUDIO_BYTES = 150 * 1024 * 1024;
+const MAX_INLINE_CHUNK_BYTES = 18 * 1024 * 1024;
 
 const SETTINGS_STORAGE_KEY = 'polyglot.settings.v1';
 const SUPPORTED_SAMPLE_RATES = [16000, 22050, 24000, 32000, 44100, 48000, 96000];
@@ -311,7 +316,10 @@ export function createPolyglotBridge(options = {}) {
   const documentObj = options.documentObj || (typeof document !== 'undefined' ? document : null);
   const settingsStorage = options.settingsStorage || defaultSettingsStorage();
 
-  const historyStore = options.historyStore || new HistoryStore();
+  const audioStore = options.audioStore || new AudioStore();
+  const historyStore = options.historyStore || new HistoryStore({
+    onRemove: id => { void audioStore.delete(id); },
+  });
   const keyStore = options.keyStore || new EncryptedKeyStore({ nativePlugin });
   const WebSocketImpl = options.WebSocketImpl || createBridgeWebSocketClass(nativePlugin);
 
@@ -319,6 +327,9 @@ export function createPolyglotBridge(options = {}) {
   let keys = { gemini: '', deepgram: '', groq: '', soniox: '' };
   let storageWarning = '';
   let speech = null;
+  let sessionRecorder = null;
+  let lastFinalizedAudio = null;
+  const activeBlobUrls = new Set();
   let pinned = false;
   let wakeLockSentinel = null;
   let initialized = false;
@@ -823,12 +834,17 @@ export function createPolyglotBridge(options = {}) {
       }
       await applyWakeLock(true);
       speech?.dispose();
+      sessionRecorder?.discard();
+      lastFinalizedAudio = null;
+      sessionRecorder = new SessionAudioRecorder(input.sampleRate, 1);
       speech = new SpeechSession(settings, keys, emit, { WebSocketImpl, fetchImpl });
       try {
         await speech.start(input.sampleRate, input.offset);
       } catch (error) {
         speech.dispose();
         speech = null;
+        sessionRecorder?.discard();
+        sessionRecorder = null;
         if (!pinned) await applyWakeLock(false);
         throw error;
       }
@@ -836,6 +852,9 @@ export function createPolyglotBridge(options = {}) {
     },
 
     audio(buffer) {
+      if (speech && !speech.closed && !speech.paused) {
+        sessionRecorder?.append(buffer);
+      }
       speech?.audio(buffer);
     },
 
@@ -855,13 +874,27 @@ export function createPolyglotBridge(options = {}) {
 
     async stop() {
       speech?.stop();
+      if (sessionRecorder) {
+        const finalized = sessionRecorder.finalize();
+        sessionRecorder = null;
+        if (finalized) {
+          lastFinalizedAudio = finalized;
+        }
+      }
       if (!pinned) await applyWakeLock(false);
       return true;
+    },
+
+    async hasPendingAudio() {
+      return Boolean(lastFinalizedAudio || sessionRecorder?.hasAudio());
     },
 
     async reset() {
       speech?.dispose();
       speech = null;
+      sessionRecorder?.discard();
+      sessionRecorder = null;
+      lastFinalizedAudio = null;
       retryQueue?.dispose();
       retryQueue = makeRetryQueue();
       segmentsById.clear();
@@ -1016,10 +1049,263 @@ export function createPolyglotBridge(options = {}) {
 
     async saveHistory(input) {
       await ensureInitialized();
-      if (!input || !Array.isArray(input.segments) || input.segments.length === 0) {
+      const hasSegments = input && Array.isArray(input.segments) && input.segments.length > 0;
+      const pendingAudio = lastFinalizedAudio;
+      if (!hasSegments && !pendingAudio) {
         throw new Error('Cannot save an empty conversation.');
       }
-      return historyStore.save(input);
+      const rand = Math.floor(Math.random() * 0xffff).toString(16).padStart(4, '0');
+      const id = typeof input?.id === 'string' && /^conv-[a-z0-9-]{1,64}$/i.test(input.id)
+        ? input.id
+        : `conv-${Date.now()}-${rand}`;
+      let audioMeta = input?.audio || null;
+      if (pendingAudio) {
+        try {
+          audioMeta = await audioStore.save(id, pendingAudio.bytes, pendingAudio);
+        } catch {
+          audioMeta = null;
+        }
+        lastFinalizedAudio = null;
+      }
+      const duration = Math.max(Number(input?.duration) || 0, Number(audioMeta?.durationSec) || 0);
+      return historyStore.save({
+        ...input,
+        id,
+        duration,
+        segments: hasSegments ? input.segments : [],
+        audio: audioMeta,
+      });
+    },
+
+    async getAudioUrl(id) {
+      await ensureInitialized();
+      if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
+      const entry = await audioStore.get(id);
+      if (!entry) return null;
+      if (typeof Blob === 'undefined' || typeof URL?.createObjectURL !== 'function') {
+        return null;
+      }
+      const url = URL.createObjectURL(new Blob([entry.bytes], { type: entry.meta.mimeType }));
+      activeBlobUrls.add(url);
+      return {
+        url,
+        mimeType: entry.meta.mimeType,
+        ext: entry.meta.ext,
+        sizeBytes: entry.meta.sizeBytes,
+        durationSec: entry.meta.durationSec || 0,
+        source: entry.meta.source || 'recorded',
+        originalName: entry.meta.originalName || '',
+      };
+    },
+
+    async getAudioBytes(id) {
+      await ensureInitialized();
+      if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
+      const entry = await audioStore.get(id);
+      if (!entry) return null;
+      return { bytes: entry.bytes, mimeType: entry.meta.mimeType };
+    },
+
+    revokeAudioUrl(url) {
+      if (typeof url === 'string' && activeBlobUrls.has(url)) {
+        activeBlobUrls.delete(url);
+        try { URL.revokeObjectURL(url); } catch {}
+      }
+    },
+
+    async exportAudio(id) {
+      await ensureInitialized();
+      if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
+      const record = await historyStore.get(id);
+      if (!record) throw new Error('Conversation not found.');
+      const entry = await audioStore.get(id);
+      if (!entry) throw new Error('No saved audio found for this conversation.');
+      const safeTitle = String(record.title || 'Polyglot')
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+        .replace(/\s+/g, '-')
+        .slice(0, 60) || 'Polyglot';
+      const dateStamp = (record.createdAt || new Date().toISOString()).slice(0, 10);
+      const filename = `${safeTitle}-${dateStamp}.${entry.meta.ext || 'wav'}`;
+      const mimeType = entry.meta.mimeType || 'audio/wav';
+
+      if (nativePlugin && typeof nativePlugin.shareFile === 'function') {
+        const res = await nativePlugin.shareFile({
+          filename,
+          mimeType,
+          content: bytesToBase64(entry.bytes),
+          isBase64: true,
+        });
+        return res?.completed !== false;
+      }
+
+      if (navigatorObj?.share && typeof File === 'function') {
+        try {
+          const file = new File([entry.bytes], filename, { type: mimeType });
+          if (!navigatorObj.canShare || navigatorObj.canShare({ files: [file] })) {
+            await navigatorObj.share({ files: [file], title: filename });
+            return true;
+          }
+        } catch (error) {
+          if (error?.name === 'AbortError') return false;
+        }
+      }
+
+      if (documentObj && typeof Blob === 'function' && typeof URL?.createObjectURL === 'function') {
+        const blob = new Blob([entry.bytes], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const anchor = documentObj.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.style.display = 'none';
+        documentObj.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return true;
+      }
+
+      return false;
+    },
+
+    async refineHistoryFromAudio(input) {
+      await ensureInitialized();
+      if (!keys.gemini) throw new Error('Add your Gemini API key in Connection settings.');
+      const id = typeof input === 'string' ? input : input?.id;
+      if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
+      const record = await historyStore.get(id);
+      if (!record) throw new Error('Conversation not found.');
+      const entry = await audioStore.get(id);
+      if (!entry) throw new Error('No saved audio found for this conversation.');
+
+      const chunks = Array.isArray(input?.chunks) && input.chunks.length > 0
+        ? input.chunks.map(c => {
+          const b = c?.bytes instanceof Uint8Array ? c.bytes : new Uint8Array(c?.bytes || 0);
+          if (!b.byteLength || b.byteLength > MAX_INLINE_CHUNK_BYTES) {
+            throw new Error('Audio chunk exceeds the 18 MB inline upload limit.');
+          }
+          return {
+            bytes: b,
+            startSec: Number.isFinite(c.startSec) ? c.startSec : 0,
+            durationSec: Number.isFinite(c.durationSec) ? c.durationSec : 0,
+            mimeType: typeof c.mimeType === 'string' ? c.mimeType : 'audio/wav',
+          };
+        })
+        : null;
+
+      const source = (input?.source === 'auto' || Object.hasOwn(LANGUAGES, input?.source)) ? input.source : record.source;
+      const target = Object.hasOwn(LANGUAGES, input?.target) ? input.target : record.target;
+      const model = settings.polishModel || settings.model || DEFAULT_POLISH_MODEL;
+      const fallbackModels = [...new Set([settings.polishModel, settings.model, DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'].filter(Boolean))];
+
+      const result = await transcribeAudioOffline({
+        audioBytes: entry.bytes,
+        mimeType: entry.meta.mimeType,
+        chunks,
+        source,
+        target,
+        customVocabulary: settings.customVocabulary,
+        model,
+        fallbackModels,
+        key: keys.gemini,
+        fetchImpl,
+        onProgress: progress => emit({ type: 'refine-progress', id, ...progress }),
+      });
+
+      const maxSegEnd = result.segments.reduce((m, s) => Math.max(m, s.end || 0), 0);
+      return historyStore.updateSegments(id, result.segments, {
+        source,
+        target,
+        duration: Math.max(record.duration || 0, entry.meta.durationSec || 0, maxSegEnd),
+        summaryLevel: settings.summaryLevel || DEFAULT_SUMMARY_LEVEL,
+      });
+    },
+
+    async importAudio(input) {
+      await ensureInitialized();
+      if (!keys.gemini) throw new Error('Add your Gemini API key in Connection settings.');
+      if (!input || !input.bytes) throw new Error('No audio file provided.');
+      const raw = input.bytes instanceof Uint8Array
+        ? input.bytes
+        : input.bytes instanceof ArrayBuffer
+          ? new Uint8Array(input.bytes)
+          : ArrayBuffer.isView(input.bytes)
+            ? new Uint8Array(input.bytes.buffer, input.bytes.byteOffset, input.bytes.byteLength)
+            : new Uint8Array(input.bytes);
+      if (!raw.byteLength) throw new Error('Audio file is empty.');
+      if (raw.byteLength > MAX_IMPORT_AUDIO_BYTES) {
+        throw new Error('Audio file is too large (maximum 150 MB).');
+      }
+
+      const originalName = typeof input.originalName === 'string'
+        ? input.originalName.split(/[\\/]/).pop().slice(0, 180)
+        : 'imported-audio.wav';
+      const mimeType = typeof input.mimeType === 'string' ? input.mimeType : 'audio/wav';
+      const source = (input.source === 'auto' || Object.hasOwn(LANGUAGES, input.source)) ? input.source : settings.source;
+      const target = Object.hasOwn(LANGUAGES, input.target) ? input.target : settings.target;
+      const durationSec = Number.isFinite(input.durationSec) && input.durationSec >= 0 ? input.durationSec : 0;
+      const rand = Math.floor(Math.random() * 0xffff).toString(16).padStart(4, '0');
+      const id = `conv-${Date.now()}-${rand}`;
+
+      const chunks = Array.isArray(input.chunks) && input.chunks.length > 0
+        ? input.chunks.map(c => {
+          const b = c?.bytes instanceof Uint8Array ? c.bytes : new Uint8Array(c?.bytes || 0);
+          if (!b.byteLength || b.byteLength > MAX_INLINE_CHUNK_BYTES) {
+            throw new Error('Audio chunk exceeds the 18 MB inline upload limit.');
+          }
+          return {
+            bytes: b,
+            startSec: Number.isFinite(c.startSec) ? c.startSec : 0,
+            durationSec: Number.isFinite(c.durationSec) ? c.durationSec : 0,
+            mimeType: typeof c.mimeType === 'string' ? c.mimeType : 'audio/wav',
+          };
+        })
+        : null;
+
+      const audioMeta = await audioStore.save(id, raw, {
+        mimeType,
+        originalName,
+        durationSec,
+        source: 'imported',
+      });
+
+      try {
+        const model = settings.polishModel || settings.model || DEFAULT_POLISH_MODEL;
+        const fallbackModels = [...new Set([settings.polishModel, settings.model, DEFAULT_POLISH_MODEL, DEFAULT_GEMINI_MODEL, 'gemini-3.6-flash'].filter(Boolean))];
+        const result = await transcribeAudioOffline({
+          audioBytes: raw,
+          mimeType: audioMeta.mimeType,
+          chunks,
+          source,
+          target,
+          customVocabulary: settings.customVocabulary,
+          model,
+          fallbackModels,
+          key: keys.gemini,
+          fetchImpl,
+          onProgress: progress => emit({ type: 'refine-progress', id, ...progress }),
+        });
+
+        const now = new Date().toISOString();
+        const maxSegEnd = result.segments.reduce((m, s) => Math.max(m, s.end || 0), 0);
+        const baseTitle = originalName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 120) || 'Imported audio';
+        return historyStore.save({
+          id,
+          title: baseTitle,
+          createdAt: now,
+          endedAt: now,
+          duration: Math.max(durationSec, maxSegEnd),
+          source,
+          target,
+          segments: result.segments,
+          audio: audioMeta,
+          audioRefined: true,
+          audioRefinedAt: now,
+          summary: { status: 'pending', level: settings.summaryLevel || DEFAULT_SUMMARY_LEVEL },
+        });
+      } catch (error) {
+        await audioStore.delete(id).catch(() => {});
+        throw error;
+      }
     },
 
     async summarizeHistory(idOrOpts, options = {}) {
@@ -1081,6 +1367,13 @@ export function createPolyglotBridge(options = {}) {
     dispose() {
       speech?.dispose();
       speech = null;
+      sessionRecorder?.discard();
+      sessionRecorder = null;
+      lastFinalizedAudio = null;
+      for (const url of activeBlobUrls) {
+        try { URL.revokeObjectURL(url); } catch {}
+      }
+      activeBlobUrls.clear();
       retryQueue?.dispose();
       segmentsById.clear();
       eventListeners.clear();

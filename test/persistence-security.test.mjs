@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { HistoryStore, sanitizeConversation, sanitizeSegment, sanitizeSummary } from '../www/js/history.js';
+import { SessionAudioRecorder, AudioStore } from '../www/js/audio-store.js';
 import { EncryptedKeyStore } from '../www/js/security.js';
 import { LANGUAGES } from '../www/js/core.js';
 
@@ -381,4 +382,72 @@ test('EncryptedKeyStore delegates to native iOS Keychain plugin when available',
   await fresh.forgetKeys();
   assert.equal(keychain.size, 0);
   assert.deepEqual(fresh.getMemoryKeys(), { gemini: '', deepgram: '', groq: '', soniox: '' });
+});
+
+test('SessionAudioRecorder encodes WAV, discards short clips, and AudioStore + HistoryStore onRemove/updateSegments work together', async () => {
+  const shortRec = new SessionAudioRecorder(16000, 1);
+  shortRec.append(new Uint8Array(16000 * 2 * 0.1));
+  assert.equal(shortRec.hasAudio(), false);
+  assert.equal(shortRec.finalize(), null);
+
+  const rec = new SessionAudioRecorder(16000, 1);
+  rec.append(new Uint8Array(24000));
+  rec.append(new Uint8Array(24000));
+  assert.equal(rec.hasAudio(), true);
+  const finalized = rec.finalize();
+  assert.ok(finalized);
+  assert.equal(finalized.mimeType, 'audio/wav');
+  assert.equal(finalized.bytes.byteLength, 44 + 48000);
+  assert.equal(finalized.durationSec, 1.5);
+
+  const audioStore = new AudioStore();
+  const removed = [];
+  let backing = [];
+  const historyStore = new HistoryStore({
+    storage: {
+      async loadAll() { return backing.map(x => structuredClone(x)); },
+      async saveAll(items) { backing = items.map(x => structuredClone(x)); },
+    },
+    maxEntries: 2,
+    onRemove: async id => {
+      removed.push(id);
+      await audioStore.delete(id);
+    },
+  });
+
+  const meta1 = await audioStore.save('conv-ios-1', finalized.bytes, finalized);
+  await historyStore.save({
+    id: 'conv-ios-1',
+    title: 'iOS Chat 1',
+    endedAt: '2026-12-20T10:00:00.000Z',
+    duration: 1.5,
+    segments: [{ id: 's1', text: 'old', translation: 'old', start: 0, end: 1 }],
+    audio: meta1,
+    summary: { status: 'ready', level: 'standard', overview: 'Old summary.' },
+  });
+
+  const loadedAudio = await audioStore.get('conv-ios-1');
+  assert.ok(loadedAudio);
+  assert.equal(loadedAudio.bytes.byteLength, 44 + 48000);
+
+  const list = await historyStore.list();
+  assert.equal(list[0].hasAudio, true);
+  assert.equal(list[0].audioRefined, false);
+
+  const updated = await historyStore.updateSegments('conv-ios-1', [
+    { text: '안녕하세요', translation: 'Hello', speaker: 0, language: 'ko', start: 0, end: 2 },
+    { text: '네', translation: 'Yes', speaker: 1, language: 'ko', start: 2, end: 3 },
+  ]);
+  assert.equal(updated.audioRefined, true);
+  assert.equal(updated.captionCount, 2);
+  assert.equal(updated.speakerCount, 2);
+  assert.equal(updated.summary.status, 'pending');
+
+  // Save 2 more newer chats -> evicts conv-ios-1 and triggers onRemove -> deletes audio
+  await historyStore.save({ id: 'conv-ios-2', title: 'iOS Chat 2', endedAt: '2026-12-20T11:00:00.000Z', segments: [{ id: 's2', text: '2', start: 0, end: 1 }] });
+  await historyStore.save({ id: 'conv-ios-3', title: 'iOS Chat 3', endedAt: '2026-12-20T12:00:00.000Z', segments: [{ id: 's3', text: '3', start: 0, end: 1 }] });
+  assert.ok(removed.includes('conv-ios-1'));
+  assert.equal(await audioStore.get('conv-ios-1'), null);
+
+  await assert.rejects(() => audioStore.save('../evil', new Uint8Array(10), { mimeType: 'audio/wav' }), /Invalid conversation ID/);
 });

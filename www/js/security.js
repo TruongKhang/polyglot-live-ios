@@ -1,9 +1,10 @@
 import { bytesToBase64, base64ToBytes } from './core.js';
 
 const DB_NAME = 'polyglot-live-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const CONVERSATIONS_STORE = 'conversations';
 const KEYSTORE_STORE = 'keystore';
+const RECORDINGS_STORE = 'recordings';
 const RECORD_ID = 'encrypted-keys';
 const CRYPTO_KEY_ID = 'aes-gcm-key';
 const DEFAULT_SERVICE = 'com.polyglotlive.ios.keys';
@@ -44,6 +45,9 @@ function openKeystoreDatabase(dbName = DB_NAME) {
       }
       if (!db.objectStoreNames.contains(KEYSTORE_STORE)) {
         db.createObjectStore(KEYSTORE_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(RECORDINGS_STORE)) {
+        db.createObjectStore(RECORDINGS_STORE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);

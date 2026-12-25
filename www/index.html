@@ -44,6 +44,8 @@
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.34 5.66L20 14"/><path d="M20 4v7h-7"/></symbol>
     <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 15v5h16v-5"/></symbol>
   </svg>
 
   <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
@@ -153,6 +155,22 @@
       </div>
 
       <div class="summary-body" id="summary-content">
+        <div class="summary-audio-bar" id="summary-audio-bar" hidden>
+          <div class="summary-audio-head">
+            <div class="summary-audio-label">
+              <svg><use href="#i-volume"/></svg>
+              <strong>Saved audio</strong>
+              <span class="summary-audio-meta" id="summary-audio-meta"></span>
+              <span class="summary-refined-badge" id="summary-refined-badge" hidden>Refined from audio</span>
+            </div>
+            <div class="summary-audio-actions">
+              <button id="export-audio-button" class="button secondary summary-audio-btn" type="button"><svg><use href="#i-download"/></svg><span>Export audio</span></button>
+              <button id="improve-audio-button" class="button primary summary-audio-btn" type="button"><svg><use href="#i-spark"/></svg><span>Improve script from audio</span></button>
+            </div>
+          </div>
+          <audio id="summary-audio-player" controls preload="metadata"></audio>
+          <div class="summary-audio-progress" id="summary-audio-progress" hidden><span class="status-dot"></span><span id="summary-audio-progress-text">Re-transcribing saved audio with Gemini…</span></div>
+        </div>
         <div class="summary-level-bar">
           <div class="summary-level-group">
             <div class="summary-level-switcher" role="tablist" aria-label="Summary detail level">
@@ -223,14 +241,18 @@
         </div>
         <div class="history-toolbar">
           <input id="history-search" type="search" placeholder="Search title, summary, transcript, or language…" aria-label="Search history">
+          <input id="import-audio-input" type="file" accept="audio/*,.wav,.m4a,.mp3,.ogg,.webm,.flac,.aac" hidden>
+          <button id="import-audio-button" class="button secondary" type="button"><svg><use href="#i-upload"/></svg><span>Import audio</span></button>
           <button id="history-new-button" class="button primary" type="button"><svg><use href="#i-plus"/></svg><span>New conversation</span></button>
         </div>
       </section>
       <div class="history-scroll">
+        <div class="summary-loading history-import-progress" id="history-import-progress" hidden><span class="status-dot"></span><span id="history-import-progress-text">Importing and transcribing audio with Gemini…</span></div>
         <div class="history-empty" id="history-empty" hidden>
           <div class="mic-orbit"><div class="mic-core"><svg><use href="#i-clock"/></svg></div><span></span></div>
           <h2>No saved conversations yet.</h2>
           <p>When you tap <strong>End</strong> during a conversation, its summary and full script are saved here automatically.</p>
+          <button id="history-empty-import-button" class="button secondary history-empty-import" type="button"><svg><use href="#i-upload"/></svg><span>Import an audio file</span></button>
         </div>
         <div class="history-list" id="history-list"></div>
       </div>

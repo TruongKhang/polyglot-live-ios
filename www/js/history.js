@@ -1,9 +1,11 @@
 import { LANGUAGES, SUMMARY_LEVELS, DEFAULT_SUMMARY_LEVEL, normalizeSummaryLevel } from './core.js';
+import { normalizeAudioMeta } from './audio-store.js';
 
 const DB_NAME = 'polyglot-live-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const CONVERSATIONS_STORE = 'conversations';
 const KEYSTORE_STORE = 'keystore';
+const RECORDINGS_STORE = 'recordings';
 
 let idSequence = 0;
 
@@ -139,6 +141,9 @@ function sanitizeConversation(input = {}) {
   const title = (typeof input.title === 'string' && input.title.trim())
     ? input.title.trim().slice(0, 160)
     : (summary.title || 'Conversation');
+  const audio = normalizeAudioMeta(input.audio);
+  const audioRefined = input.audioRefined === true;
+  const audioRefinedAt = input.audioRefinedAt ? sanitizeIsoDate(input.audioRefinedAt, '') : '';
 
   return {
     id,
@@ -151,6 +156,9 @@ function sanitizeConversation(input = {}) {
     segments,
     captionCount: segments.length,
     speakerCount: speakers.size,
+    audio,
+    audioRefined,
+    audioRefinedAt,
     summary,
   };
 }
@@ -165,6 +173,9 @@ function openHistoryDatabase(dbName = DB_NAME) {
       }
       if (!db.objectStoreNames.contains(KEYSTORE_STORE)) {
         db.createObjectStore(KEYSTORE_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(RECORDINGS_STORE)) {
+        db.createObjectStore(RECORDINGS_STORE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -271,6 +282,7 @@ class HistoryStore {
     let storage = null;
     let maxEntries = 100;
     let dbName = DB_NAME;
+    let onRemove = null;
 
     if (options && typeof options === 'object' && (
       typeof options.loadAll === 'function'
@@ -283,10 +295,12 @@ class HistoryStore {
       storage = options.storage || null;
       maxEntries = Number.isFinite(options.maxEntries) ? options.maxEntries : 100;
       dbName = options.dbName || DB_NAME;
+      onRemove = typeof options.onRemove === 'function' ? options.onRemove : null;
     }
 
     this.maxEntries = Math.max(1, maxEntries);
     this.adapter = normalizeAdapter(storage, dbName);
+    this.onRemove = onRemove;
   }
 
   async load() {
@@ -335,6 +349,8 @@ class HistoryStore {
           summaryStatus: readyFallback ? 'ready' : item.summary.status,
           summaryLevel: readyFallback?.level || item.summary.level || DEFAULT_SUMMARY_LEVEL,
           overview: readyFallback?.overview || item.summary.overview,
+          hasAudio: Boolean(item.audio),
+          audioRefined: Boolean(item.audioRefined),
           searchText: combinedSearch,
         };
       });
@@ -354,8 +370,69 @@ class HistoryStore {
       .sort((a, b) => Date.parse(b.endedAt || b.createdAt) - Date.parse(a.endedAt || a.createdAt));
     items.unshift(clean);
     const trimmed = items.slice(0, this.maxEntries);
+    const evicted = items.slice(this.maxEntries);
     await this.persist(trimmed);
+    if (this.onRemove) {
+      for (const old of evicted) {
+        try { await this.onRemove(old.id); } catch {}
+      }
+    }
     return clean;
+  }
+
+  async updateAudio(id, audioInput) {
+    if (typeof id !== 'string' || !id) return null;
+    const items = await this.load();
+    const index = items.findIndex(item => item.id === id);
+    if (index === -1) return null;
+    const existing = items[index];
+    const audio = normalizeAudioMeta(audioInput);
+    const updated = {
+      ...existing,
+      audio,
+      duration: existing.duration > 0 ? existing.duration : (audio?.durationSec || 0),
+    };
+    items[index] = updated;
+    await this.persist(items);
+    return updated;
+  }
+
+  async updateSegments(id, segmentsInput, meta = {}) {
+    if (typeof id !== 'string' || !id) return null;
+    const items = await this.load();
+    const index = items.findIndex(item => item.id === id);
+    if (index === -1) return null;
+    const existing = items[index];
+    const rawSegments = Array.isArray(segmentsInput) ? segmentsInput.slice(0, 5000) : [];
+    const target = meta.target && Object.hasOwn(LANGUAGES, meta.target) ? meta.target : existing.target;
+    const segments = [];
+    for (const item of rawSegments) {
+      const clean = sanitizeSegment(item, target);
+      if (clean) segments.push(clean);
+    }
+    const speakers = new Set(segments.map(s => s.speaker).filter(s => s !== null));
+    const maxEnd = segments.reduce((max, s) => Math.max(max, Number.isFinite(s.end) ? s.end : 0), 0);
+    const nextDuration = Number.isFinite(meta.duration) && meta.duration >= 0
+      ? meta.duration
+      : Math.max(existing.duration || 0, maxEnd);
+    const activeLevel = normalizeSummaryLevel(meta.summaryLevel || existing.summary?.level || DEFAULT_SUMMARY_LEVEL);
+    const resetSummary = sanitizeSummary({ level: activeLevel, status: 'pending', levels: {} });
+    const updated = {
+      ...existing,
+      source: meta.source === 'auto' || Object.hasOwn(LANGUAGES, meta.source) ? meta.source : existing.source,
+      target,
+      duration: nextDuration,
+      segments,
+      captionCount: segments.length,
+      speakerCount: speakers.size,
+      audio: meta.audio !== undefined ? normalizeAudioMeta(meta.audio) : existing.audio,
+      audioRefined: true,
+      audioRefinedAt: new Date().toISOString(),
+      summary: resetSummary,
+    };
+    items[index] = updated;
+    await this.persist(items);
+    return updated;
   }
 
   async updateSummary(id, summaryInput) {
@@ -384,6 +461,9 @@ class HistoryStore {
     const next = items.filter(item => item.id !== id);
     if (next.length === items.length) return false;
     await this.persist(next);
+    if (this.onRemove) {
+      try { await this.onRemove(id); } catch {}
+    }
     return true;
   }
 

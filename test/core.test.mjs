@@ -40,6 +40,9 @@ import {
   DEFAULT_SUMMARY_LEVEL,
   normalizeSummaryLevel,
   summarizeConversation,
+  splitWavIntoChunks,
+  parseOfflineTranscriptResponse,
+  transcribeAudioOffline,
   exportTranscript,
 } from '../www/js/core.js';
 import { SpeechSession } from '../www/js/speech.js';
@@ -2376,4 +2379,107 @@ test('gemini-live-translate uses tiered source-locked setup and suppresses conta
   } finally {
     session.dispose();
   }
+});
+
+test('splitWavIntoChunks keeps short real fixture intact and cuts 7-minute WAV near quiet gaps', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const realWav = fs.readFileSync(path.join(dir, 'fixtures', 'scrum-261223-farfield.wav'));
+  const single = splitWavIntoChunks(realWav, { targetChunkSec: 180 });
+  assert.equal(single.length, 1);
+  assert.equal(single[0].startSec, 0);
+  assert.ok(single[0].durationSec > 9 && single[0].durationSec < 10);
+
+  const sr = 16000;
+  const totalSec = 420;
+  const pcm = new Uint8Array(sr * totalSec * 2);
+  const view = new DataView(pcm.buffer);
+  for (let i = 0; i < sr * totalSec; i++) {
+    const t = i / sr;
+    const inQuietGap = (t >= 174 && t <= 176) || (t >= 354 && t <= 356);
+    const amp = inQuietGap ? 10 : 8000;
+    view.setInt16(i * 2, Math.round(amp * Math.sin(2 * Math.PI * 440 * t)), true);
+  }
+  const bigWav = encodeWav(pcm, sr, 1);
+  const chunks = splitWavIntoChunks(bigWav, { targetChunkSec: 180, searchWindowSec: 12, minChunkSec: 15 });
+  assert.ok(chunks.length >= 2);
+  assert.equal(chunks[0].startSec, 0);
+  assert.ok(chunks[0].durationSec >= 174 && chunks[0].durationSec <= 176.2);
+  for (const ch of chunks) {
+    assert.equal(String.fromCharCode(...ch.bytes.subarray(0, 4)), 'RIFF');
+    assert.equal(new DataView(ch.bytes.buffer, ch.bytes.byteOffset, ch.bytes.byteLength).getUint32(40, true), ch.bytes.byteLength - 44);
+  }
+  const lastEnd = chunks.at(-1).startSec + chunks.at(-1).durationSec;
+  assert.ok(Math.abs(lastEnd - totalSec) < 0.05);
+});
+
+test('parseOfflineTranscriptResponse and transcribeAudioOffline handle multi-chunk context, offsets, fallback, and filtering', async () => {
+  const truncated = '{"segments":[{"start":0,"end":2,"speaker":0,"language":"ko","text":"첫번째","translation":"First"},{"start":2,"end":4,"speaker":1,"language":"ko","text":"두번째","translation":"Sec';
+  assert.equal(parseOfflineTranscriptResponse(truncated, 'ko', 0).length, 1);
+
+  const chunkA = { bytes: encodeWav(new Uint8Array(3200), 16000, 1), startSec: 0, durationSec: 0.1, mimeType: 'audio/wav' };
+  const chunkB = { bytes: encodeWav(new Uint8Array(3200), 16000, 1), startSec: 180, durationSec: 0.1, mimeType: 'audio/wav' };
+  const calls = [];
+  const progressEvents = [];
+
+  const result = await transcribeAudioOffline({
+    chunks: [chunkA, chunkB],
+    source: 'ko',
+    target: 'en',
+    customVocabulary: 'Polyglot, Kubernetes',
+    model: 'gemini-3.8-flash',
+    fallbackModels: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+    key: 'gem-key',
+    retryDelayMs: 5,
+    onProgress: p => progressEvents.push(p),
+    fetchImpl: async (url, options) => {
+      const body = JSON.parse(options.body);
+      const modelMatch = /models\/([^:]+):generateContent/.exec(String(url));
+      const requestedModel = decodeURIComponent(modelMatch?.[1] || '');
+      const userText = body.contents[0].parts[1].text;
+      calls.push({ model: requestedModel, userText, system: body.systemInstruction.parts[0].text });
+      if (calls.length === 1) {
+        return new Response(JSON.stringify({ error: { message: 'Overloaded' } }), { status: 503 });
+      }
+      if (userText.includes('part 1 of 2')) {
+        return new Response(JSON.stringify({
+          candidates: [{
+            content: {
+              parts: [{
+                text: JSON.stringify({
+                  segments: [
+                    { start: 0, end: 5, speaker: 0, language: 'ko', text: '오늘 회의 시작합니다.', translation: 'Starting today meeting.' },
+                    { start: 5, end: 7, speaker: 0, language: 'es', text: 'Ay, yo ni me acuerdo yo', translation: 'Oh I do not remember' },
+                  ],
+                }),
+              }],
+            },
+          }],
+        }));
+      }
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                segments: [
+                  { start: 1.2, end: 4.8, speaker: 1, language: 'ko', text: '네, Kubernetes 배포 확인했습니다.', translation: 'Yes, confirmed the Kubernetes deployment.' },
+                ],
+              }),
+            }],
+          },
+        }],
+      }));
+    },
+  });
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].model, 'gemini-3.5-flash-lite');
+  assert.match(calls[2].userText, /오늘 회의 시작합니다/);
+  assert.equal(result.segments.length, 2);
+  assert.equal(result.segments[1].start, 181.2);
+  assert.equal(result.segments[1].end, 184.8);
+  assert.equal(progressEvents.at(-1).percent, 100);
 });

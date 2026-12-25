@@ -124,6 +124,7 @@ This document transfers full context from the Windows planning/implementation se
    - **End** -> saved to History -> Gemini Summary generated -> switch **Brief | Standard | Detailed** tabs (verifying Topic Breakdown, Open Questions, cached instant switch, Copy summary, and Regenerate) -> **View full script**.
    - **History search** (title, summary, transcript, language) & **delete**.
    - **Export** (TXT / SRT / JSON) via iOS Share Sheet.
+   - **Audio recording, playback, export, import & offline refinement:** verify `#summary-audio-bar` playback and Export audio on Summary (via iOS Share Sheet), test **Improve script from audio** to re-transcribe with full context and refresh summary, and test **Import audio** from History with an M4A/WAV file.
 
 ## 6. Suggested First Prompt for MacBook Antigravity
 > Read `docs/HANDOFF.md` and `AGENTS.md`. Help me verify the macOS toolchain, sync Capacitor 7, fix any Xcode/Swift build issues, and install Polyglot Live onto my iPhone using my free Apple ID (Personal Team).

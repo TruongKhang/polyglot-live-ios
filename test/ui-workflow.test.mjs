@@ -17,7 +17,7 @@ const MOCK_BROWSER_HARNESS_SCRIPT = `
 
   const origCreateObjectURL = URL.createObjectURL.bind(URL);
   URL.createObjectURL = (blob) => {
-    if (blob && typeof blob.text === 'function') {
+    if (blob && typeof blob.text === 'function' && !String(blob.type || '').startsWith('audio/')) {
       blob.text().then(content => {
         window.__exportedFiles.push({ type: blob.type, size: blob.size, content });
       }).catch(() => {});
@@ -148,6 +148,7 @@ test('native-bridge handles iOS audioInterruption events cleanly', async () => {
 test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async () => {
   const summaryAttemptModels = [];
   const translateRequests = [];
+  let offlineAudioCalls = 0;
 
   const session = await launchCdpSession({
     initScripts: [MOCK_BROWSER_HARNESS_SCRIPT],
@@ -208,7 +209,48 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
         if (url.includes(':generateContent')) {
           const match = /models\/([^:]+):generateContent/.exec(url);
           const modelName = decodeURIComponent(match?.[1] || '');
-          const reqBody = JSON.parse(request.postData || '{}');
+          const rawPostData = Array.isArray(request.postDataEntries) && request.postDataEntries.length > 0
+            ? request.postDataEntries.map(entry => Buffer.from(entry.bytes || '', 'base64').toString('utf8')).join('')
+            : (request.postData || '');
+          let reqBody = null;
+          try {
+            reqBody = rawPostData ? JSON.parse(rawPostData) : null;
+          } catch {
+            reqBody = null;
+          }
+          const hasAudio = reqBody
+            ? Boolean(reqBody?.contents?.[0]?.parts?.some(p => p?.inlineData?.mimeType?.startsWith('audio/')))
+            : ((rawPostData.includes('"inlineData"') && rawPostData.includes('audio/')) || (request.hasPostData && !rawPostData));
+          if (hasAudio) {
+            offlineAudioCalls++;
+            const isRefined = offlineAudioCalls > 1;
+            return {
+              status: 200,
+              headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+              body: {
+                candidates: [{
+                  content: {
+                    parts: [{
+                      text: JSON.stringify({
+                        segments: [{
+                          start: 0.5,
+                          end: 9.0,
+                          speaker: 0,
+                          language: 'ko',
+                          text: isRefined
+                            ? '스크럼 회의를 시작하겠습니다. 디자인을 확정했습니다.'
+                            : '스크럼 회의를 시작하겠습니다.',
+                          translation: isRefined
+                            ? 'Starting the scrum meeting. Design finalized.'
+                            : 'Starting the scrum meeting.',
+                        }],
+                      }),
+                    }],
+                  },
+                }],
+              },
+            };
+          }
           if (reqBody?.generationConfig?.responseMimeType !== 'application/json') {
             const promptText = String(reqBody?.contents?.[0]?.parts?.[0]?.text || '');
             const draft = promptText.split('Draft translation:\n')[1] || '';
@@ -219,6 +261,28 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
                 candidates: [{
                   content: {
                     parts: [{ text: draft.trim() }],
+                  },
+                }],
+              },
+            };
+          }
+          if (offlineAudioCalls > 0) {
+            return {
+              status: 200,
+              headers: { ...CORS_HEADERS, 'content-type': 'application/json' },
+              body: {
+                candidates: [{
+                  content: {
+                    parts: [{
+                      text: JSON.stringify({
+                        title: offlineAudioCalls > 1 ? 'Refined Scrum Summary' : 'Imported Scrum Summary',
+                        overview: offlineAudioCalls > 1 ? 'Updated overview after audio refinement.' : 'Initial overview from imported WAV.',
+                        sections: [],
+                        keyPoints: ['Scrum started'],
+                        actionItems: [],
+                        openQuestions: [],
+                      }),
+                    }],
                   },
                 }],
               },
@@ -360,7 +424,7 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     const storageAudit = await session.eval(`(async () => {
       const lsDump = JSON.stringify(Object.entries(localStorage));
       const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open('polyglot-live-db', 1);
+        const req = indexedDB.open('polyglot-live-db');
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -645,6 +709,48 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     assert.equal(await session.eval('document.getElementById("noise-mode").value'), 'far-field');
     await session.click('#close-settings');
     await session.waitFor('document.getElementById("settings-dialog").open === false');
+
+    // 13. Offline audio import (real Scrum fixture WAV) + audio player + Improve script from audio
+    await session.select('#source-language', 'ko');
+    await session.waitFor('document.getElementById("source-label").textContent === "Korean"');
+    await session.select('#target-language', 'en');
+    await session.waitFor('document.getElementById("target-label").textContent === "English"');
+    await session.click('#nav-history');
+    await session.waitFor('!document.getElementById("history-view").hidden');
+    const fsMod = await import('node:fs');
+    const pathMod = await import('node:path');
+    const { fileURLToPath: urlToPath } = await import('node:url');
+    const testDir = pathMod.dirname(urlToPath(import.meta.url));
+    const scrumWavB64 = fsMod.readFileSync(pathMod.join(testDir, 'fixtures', 'scrum-261223-farfield.wav')).toString('base64');
+
+    await session.eval(`(() => {
+      const bin = atob(${JSON.stringify(scrumWavB64)});
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const file = new File([bytes], 'scrum-261223-farfield.wav', { type: 'audio/wav' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const input = document.getElementById('import-audio-input');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+
+    await session.waitFor('!document.getElementById("summary-view").hidden && !document.getElementById("summary-audio-bar").hidden && !document.getElementById("summary-cards").hidden', 15000);
+    assert.equal(await session.eval('document.getElementById("summary-audio-player").getAttribute("src")?.startsWith("blob:")'), true);
+    assert.equal(await session.eval('document.getElementById("summary-refined-badge").hidden'), false);
+    assert.match(await session.eval('document.getElementById("summary-overview").textContent'), /Initial overview/);
+
+    // Click "Improve script from audio" and verify re-transcription + refreshed summary
+    await session.click('#improve-audio-button');
+    await session.waitFor('/Updated overview after audio refinement/.test(document.getElementById("summary-overview").textContent)', 15000);
+    assert.equal(offlineAudioCalls, 2);
+
+    // Verify History card shows Audio & Refined badges
+    await session.click('#summary-back');
+    await session.waitFor('!document.getElementById("history-view").hidden');
+    const badgeTexts = await session.eval('[...document.querySelectorAll("#history-list .history-card")][0]?.textContent || ""');
+    assert.match(badgeTexts, /Audio/);
+    assert.match(badgeTexts, /Refined/);
 
     assert.deepEqual(session.consoleErrors, []);
     assert.deepEqual(session.pageErrors, []);

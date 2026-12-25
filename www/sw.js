@@ -1,4 +1,4 @@
-const CACHE_NAME = 'polyglot-live-ios-v5';
+const CACHE_NAME = 'polyglot-live-ios-v6';
 const APP_SHELL = [
   './',
   './index.html',
@@ -9,6 +9,7 @@ const APP_SHELL = [
   './js/vad.js',
   './js/speech.js',
   './js/history.js',
+  './js/audio-store.js',
   './js/security.js',
   './js/audio-dsp.js',
   './js/audio-worklet.js',

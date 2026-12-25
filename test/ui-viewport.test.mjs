@@ -77,8 +77,47 @@ test('iPhone 13-17 portrait and landscape viewport layout, safe-areas, and dialo
     await session.navigate();
     await session.waitFor('typeof window.polyglot === "object"');
 
-    // Seed one history record so History and Summary/Full script views have realistic content.
+    // Seed one history record (with saved WAV audio) so History, Summary, Audio bar, and Full script views have realistic content.
     await session.eval(`(async () => {
+      const wavLen = 44 + 16000;
+      const wav = new Uint8Array(wavLen);
+      const dv = new DataView(wav.buffer);
+      'RIFF'.split('').forEach((c, i) => wav[i] = c.charCodeAt(0));
+      dv.setUint32(4, 36 + 16000, true);
+      'WAVEfmt '.split('').forEach((c, i) => wav[8 + i] = c.charCodeAt(0));
+      dv.setUint32(16, 16, true);
+      dv.setUint16(20, 1, true);
+      dv.setUint16(22, 1, true);
+      dv.setUint32(24, 16000, true);
+      dv.setUint32(28, 32000, true);
+      dv.setUint16(32, 2, true);
+      dv.setUint16(34, 16, true);
+      'data'.split('').forEach((c, i) => wav[36 + i] = c.charCodeAt(0));
+      dv.setUint32(40, 16000, true);
+
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('polyglot-live-db', 2);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains('conversations')) d.createObjectStore('conversations', { keyPath: 'id' });
+          if (!d.objectStoreNames.contains('keystore')) d.createObjectStore('keystore', { keyPath: 'id' });
+          if (!d.objectStoreNames.contains('recordings')) d.createObjectStore('recordings', { keyPath: 'id' });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('recordings', 'readwrite');
+        tx.objectStore('recordings').put({
+          id: 'conv-viewport-seed',
+          bytes: wav,
+          meta: { mimeType: 'audio/wav', ext: 'wav', sizeBytes: wavLen, durationSec: 0.5, sampleRate: 16000, channels: 1, source: 'recorded' },
+        });
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+
       await window.polyglot.saveHistory({
         id: 'conv-viewport-seed',
         title: 'Design & API Sync',
@@ -87,6 +126,7 @@ test('iPhone 13-17 portrait and landscape viewport layout, safe-areas, and dialo
         duration: 300,
         source: 'ko',
         target: 'en',
+        audio: { mimeType: 'audio/wav', ext: 'wav', sizeBytes: wavLen, durationSec: 0.5, sampleRate: 16000, channels: 1, source: 'recorded' },
         segments: [
           { id: 's1', text: '오늘 회의에서 새 디자인을 확정합시다.', translation: 'Let us finalize the new design in today’s meeting.', speaker: 0, language: 'ko', target: 'en', start: 0, end: 4, final: true, done: true },
           { id: 's2', text: '네, 바로 정리해서 공유할게요.', translation: 'Yes, I will organize and share it right away.', speaker: 1, language: 'ko', target: 'en', start: 5, end: 9, final: true, done: true },
@@ -144,12 +184,13 @@ test('iPhone 13-17 portrait and landscape viewport layout, safe-areas, and dialo
         '#sidebar-toggle', '#pin-button', '#history-search', '#history-new-button', '.history-delete-btn',
       ]);
 
-      // 4. Summary view + Full Script view
+      // 4. Summary view + Audio bar + Full Script view
       await session.click('.history-card');
-      await session.waitFor('!document.getElementById("summary-view").hidden && !document.getElementById("summary-cards").hidden');
+      await session.waitFor('!document.getElementById("summary-view").hidden && !document.getElementById("summary-cards").hidden && !document.getElementById("summary-audio-bar").hidden');
       await assertLayoutHealthy(session, `${vp.name} [Summary]`, [
         '#sidebar-toggle', '#pin-button', '#summary-back', '#summary-export-format',
         '#summary-export-button', '#toggle-script-button', '#summary-new-button',
+        '#export-audio-button', '#improve-audio-button', '#summary-audio-player',
         '#summary-level-brief', '#summary-level-standard', '#summary-level-detailed',
         '#copy-summary-button', '#regenerate-summary-button',
       ], { checkVertical: false });
