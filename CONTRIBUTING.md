@@ -26,7 +26,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 verify
 powershell -ExecutionPolicy Bypass -File .\scripts\run-eval.ps1 --update-baseline
 powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 verify
 
-# 5. Commit, push branch, and print the 1-click GitHub PR URL
+# 5. Commit, push branch, and auto-open the PR via gh (falls back to printing the Compare URL)
 git add -A
 git commit -m "feat: describe your change"
 powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 push -SkipVerify

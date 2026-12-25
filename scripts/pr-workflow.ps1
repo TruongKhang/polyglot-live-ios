@@ -6,6 +6,9 @@ param(
   [Parameter(Position = 1)]
   [string]$BranchName = '',
 
+  [string]$Title = '',
+  [string]$Body = '',
+  [switch]$NoPr,
   [switch]$SkipVerify
 )
 
@@ -18,7 +21,7 @@ function Invoke-RepoNode {
   $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
   if ($nodeCmd) {
     & $nodeCmd.Source @NodeArgs
-    return $LASTEXITCODE
+    return [int]$LASTEXITCODE
   }
   $electronExe = 'C:\Users\VSN-LT-009\Documents\projects\polyglot-live\node_modules\electron\dist\electron.exe'
   if (-not (Test-Path $electronExe)) {
@@ -34,6 +37,14 @@ function Invoke-RepoNode {
   return [int]$code
 }
 
+function Resolve-GhCommand {
+  $pluginGh = Join-Path $env:USERPROFILE '.gemini\config\plugins\github\skills\github\scripts\gh.cmd'
+  if (Test-Path $pluginGh) { return $pluginGh }
+  $cmd = Get-Command gh -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  return $null
+}
+
 function Invoke-Verify {
   Write-Host '==> Step 1/3: Syntax & JSON checks (scripts/check.mjs)' -ForegroundColor Cyan
   $c1 = Invoke-RepoNode @('scripts/check.mjs')
@@ -46,10 +57,8 @@ function Invoke-Verify {
   Write-Host '==> Step 3/3: Strict zero-regression eval vs origin/main baseline' -ForegroundColor Cyan
   $tmpBase = Join-Path ([System.IO.Path]::GetTempPath()) ("polyglot-main-baseline-" + [System.Guid]::NewGuid().ToString('N') + ".json")
   try {
-    $hasOriginMain = $false
     cmd /c "git show origin/main:eval/baseline.json > `"$tmpBase`" 2>nul"
     if ($LASTEXITCODE -eq 0 -and (Test-Path $tmpBase) -and (Get-Item $tmpBase).Length -gt 0) {
-      $hasOriginMain = $true
       Write-Host "Comparing against origin/main:eval/baseline.json"
     } else {
       Write-Host "origin/main:eval/baseline.json not found locally; comparing against eval/baseline.json"
@@ -100,16 +109,45 @@ switch ($Action) {
     }
     git push -u origin $current
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $prUrl = "https://github.com/TruongKhang/polyglot-live-ios/compare/main...${current}?expand=1"
+
     Write-Host ''
     Write-Host "Branch '$current' pushed to origin." -ForegroundColor Green
-    Write-Host "Open Pull Request: $prUrl" -ForegroundColor Yellow
+
+    $openedPrUrl = $null
+    if (-not $NoPr) {
+      $ghCmd = Resolve-GhCommand
+      if ($ghCmd) {
+        $existingUrl = (& $ghCmd pr view $current --json url --jq .url 2>$null)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingUrl)) {
+          $openedPrUrl = $existingUrl.Trim()
+          Write-Host "Pull Request already open: $openedPrUrl" -ForegroundColor Yellow
+        } else {
+          if (-not [string]::IsNullOrWhiteSpace($Title)) {
+            $prBody = if (-not [string]::IsNullOrWhiteSpace($Body)) { $Body } else { "Automated PR for ``$current``." }
+            $created = (& $ghCmd pr create --base main --head $current --title $Title --body $prBody 2>&1)
+          } else {
+            $created = (& $ghCmd pr create --base main --head $current --fill 2>&1)
+          }
+          if ($LASTEXITCODE -eq 0) {
+            $openedPrUrl = ($created | Select-Object -Last 1).ToString().Trim()
+            Write-Host "Opened Pull Request: $openedPrUrl" -ForegroundColor Green
+          } else {
+            Write-Host "Could not auto-create PR via gh ($($created -join ' '))." -ForegroundColor DarkYellow
+          }
+        }
+      }
+    }
+
+    if (-not $openedPrUrl) {
+      $prUrl = "https://github.com/TruongKhang/polyglot-live-ios/compare/main...${current}?expand=1"
+      Write-Host "Open Pull Request: $prUrl" -ForegroundColor Yellow
+    }
   }
 
   default {
     Write-Host 'Polyglot Live PR Workflow Helper'
-    Write-Host '  start <branch-name>  Fetch origin/main, update main, and create a new feature branch'
-    Write-Host '  verify               Run check.mjs, ci-hygiene.mjs, and strict eval vs origin/main'
-    Write-Host '  push [-SkipVerify]   Push current feature branch and print the GitHub PR creation URL'
+    Write-Host '  start <branch-name>                       Fetch origin/main, update main, and create a new feature branch'
+    Write-Host '  verify                                    Run check.mjs, ci-hygiene.mjs, and strict eval vs origin/main'
+    Write-Host '  push [-SkipVerify] [-NoPr] [-Title] [-Body]  Push branch and auto-open PR via gh (or print URL)'
   }
 }

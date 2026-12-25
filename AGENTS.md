@@ -52,7 +52,7 @@ For every new feature, bug fix, refactor, or improvement:
 2. **Implement & add/update tests** — maintain 100% parity with the Desktop Electron app (`polyglot-live`) where applicable.
 3. **Verify locally with strict eval against `origin/main`'s baseline** — run `scripts/pr-workflow.ps1 verify` (or `scripts/pr-workflow.sh verify`), which runs syntax/JSON checks, `scripts/ci-hygiene.mjs`, and `eval/run-eval.mjs --strict --baseline <origin/main baseline> --verify-pr-baseline eval/baseline.json`. All CI Gate suites must pass and **no eval score may get worse** (`delta >= 0.00`).
 4. **Ratchet baseline only upward** — if capability scores genuinely improved (never by memorizing or gaming `unseen_hygiene_holdout`), run `node eval/run-eval.mjs --update-baseline` and re-verify `--strict`.
-5. **Push branch & open a PR targeting `main`** — use `.github/pull_request_template.md`.
+5. **Push branch & open a PR targeting `main`** — `scripts/pr-workflow.ps1 push` / `scripts/pr-workflow.sh push` auto-opens the PR via `gh` (or prints the Compare URL if `gh` is unavailable). Use `.github/pull_request_template.md`.
 6. **Wait for green CIs before merging** — `Code & Unit Checks`, `Eval Gate (No Regressions)`, and `Build Unsigned iOS IPA (iPhone 13-17)` must all pass with zero eval regressions. Human review is optional; merge once CIs are green.
 
 ## Security Rules
