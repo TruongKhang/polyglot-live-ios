@@ -365,25 +365,48 @@ async function evalLivePipeline() {
   const pickedAfter404 = tracker.pickModel('gemini-3.5-flash-lite', 0, t0 + 1000);
   checks.push(pickedAfter429 !== 'gemini-3.5-flash-lite' && pickedAfter404 !== pickedAfter429);
 
+  // 4. TranslationQueue chronological priority on retry (deterministic barrier — zero timing flake)
   const order = [];
+  const doneIds = new Set();
+  let resolveATried;
+  let resolveAllDone;
+  const aTried = new Promise(r => { resolveATried = r; });
+  const allDone = new Promise(r => { resolveAllDone = r; });
   const q = new TranslationQueue(
     async job => {
       order.push(`${job.id}#${job.attempt}`);
-      if (job.id === 'A' && job.attempt === 0) { const e = new Error('transient'); e.retryable = true; e.retryAfterMs = 10; throw e; }
-      await new Promise(r => setTimeout(r, 15));
+      if (job.id === 'A' && job.attempt === 0) {
+        resolveATried();
+        const e = new Error('transient');
+        e.retryable = true;
+        e.retryAfterMs = 25;
+        throw e;
+      }
+      if (job.id === 'B') {
+        const deadline = Date.now() + 500;
+        while (q.retryTimers.has('A') && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 5));
+        }
+      }
       return 'ok';
     },
-    () => {},
+    ev => {
+      if (ev?.type === 'translation' && ev.done) {
+        doneIds.add(ev.id);
+        if (doneIds.size === 3) resolveAllDone();
+      }
+    },
     2,
-    { maxActiveFinal: 1, maxRateLimitRetries: 2, usesModelFallback: true, fallbackRetryMs: 10 },
+    { maxActiveFinal: 1, maxRateLimitRetries: 2, usesModelFallback: true, fallbackRetryMs: 25 },
   );
   try {
     q.submit({ id: 'A', text: 'first', final: true, target: 'en' });
+    await aTried;
     await new Promise(r => setImmediate(r));
     q.submit({ id: 'B', text: 'second', final: true, target: 'en' });
     q.submit({ id: 'C', text: 'third', final: true, target: 'en' });
-    await new Promise(r => setTimeout(r, 120));
-    checks.push(order.join(',') === 'A#0,B#0,A#1,C#0');
+    await Promise.race([allDone, new Promise(r => setTimeout(r, 2000))]);
+    checks.push(order.join(',') === 'A#0,B#0,A#1,C#0' && doneIds.size === 3);
   } finally {
     q.dispose();
   }
