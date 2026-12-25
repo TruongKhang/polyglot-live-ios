@@ -1282,17 +1282,38 @@ export function createPolyglotBridge(options = {}) {
         onProgress: progress => emit({ type: 'refine-progress', id, ...progress }),
       });
 
+      if (result.segments.length === 0) {
+        throw new Error(
+          record.segments.length > 0
+            ? 'Gemini did not detect clear speech in the saved audio. Your original script was kept unchanged.'
+            : 'No clear speech was detected in the saved audio.',
+        );
+      }
+
+      const audioDuration = Number(entry.meta?.durationSec) || Number(record.audio?.durationSec) || 0;
       const maxSegEnd = result.segments.reduce((m, s) => Math.max(m, s.end || 0), 0);
+      const nextDuration = audioDuration > 0 ? audioDuration : Math.max(record.duration || 0, maxSegEnd);
       const updated = await historyStore.updateSegments(id, result.segments, {
         source,
         target,
-        duration: Math.max(record.duration || 0, entry.meta.durationSec || 0, maxSegEnd),
+        duration: nextDuration,
         summaryLevel: settings.summaryLevel || DEFAULT_SUMMARY_LEVEL,
       });
       if (updated && settings.googleDriveSyncEnabled !== false) {
         void driveSync.pushConversation(updated.id);
       }
       return updated;
+    },
+
+    async restoreOriginalScript(id) {
+      await ensureInitialized();
+      if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
+      const restored = await historyStore.restoreOriginalSegments(id);
+      if (!restored) throw new Error('No original script backup is available for this conversation.');
+      if (settings.googleDriveSyncEnabled !== false) {
+        void driveSync.pushConversation(restored.id);
+      }
+      return restored;
     },
 
     async importAudio(input) {
@@ -1362,13 +1383,15 @@ export function createPolyglotBridge(options = {}) {
 
         const now = new Date().toISOString();
         const maxSegEnd = result.segments.reduce((m, s) => Math.max(m, s.end || 0), 0);
+        const authDuration = Number(audioMeta?.durationSec) || durationSec || 0;
+        const nextDuration = authDuration > 0 ? authDuration : maxSegEnd;
         const baseTitle = originalName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 120) || 'Imported audio';
         const saved = await historyStore.save({
           id,
           title: baseTitle,
           createdAt: now,
           endedAt: now,
-          duration: Math.max(durationSec, maxSegEnd),
+          duration: nextDuration,
           source,
           target,
           segments: result.segments,

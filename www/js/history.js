@@ -145,6 +145,13 @@ function sanitizeConversation(input = {}) {
     const clean = sanitizeSegment(item, target);
     if (clean) segments.push(clean);
   }
+  const rawOriginalSegments = Array.isArray(input.originalSegments) ? input.originalSegments.slice(0, 5000) : [];
+  const originalSegments = [];
+  for (const item of rawOriginalSegments) {
+    const clean = sanitizeSegment(item, target);
+    if (clean) originalSegments.push(clean);
+  }
+  const originalDuration = Number.isFinite(input.originalDuration) && input.originalDuration >= 0 ? input.originalDuration : 0;
   const speakers = new Set(segments.map(s => s.speaker).filter(s => s !== null));
   const summary = sanitizeSummary(input.summary);
   const title = (typeof input.title === 'string' && input.title.trim())
@@ -168,6 +175,8 @@ function sanitizeConversation(input = {}) {
     source,
     target,
     segments,
+    originalSegments,
+    originalDuration,
     captionCount: segments.length,
     speakerCount: speakers.size,
     audio,
@@ -454,6 +463,13 @@ class HistoryStore {
     const nextDuration = Number.isFinite(meta.duration) && meta.duration >= 0
       ? meta.duration
       : Math.max(existing.duration || 0, maxEnd);
+    const hasExistingBackup = Array.isArray(existing.originalSegments) && existing.originalSegments.length > 0;
+    const originalSegments = hasExistingBackup
+      ? existing.originalSegments
+      : (!existing.audioRefined && existing.segments.length > 0 ? existing.segments : []);
+    const originalDuration = hasExistingBackup
+      ? (existing.originalDuration || 0)
+      : (!existing.audioRefined && existing.segments.length > 0 ? (existing.duration || 0) : 0);
     const activeLevel = normalizeSummaryLevel(meta.summaryLevel || existing.summary?.level || DEFAULT_SUMMARY_LEVEL);
     const resetSummary = sanitizeSummary({ level: activeLevel, status: 'pending', levels: {} });
     const updated = {
@@ -462,11 +478,42 @@ class HistoryStore {
       target,
       duration: nextDuration,
       segments,
+      originalSegments,
+      originalDuration,
       captionCount: segments.length,
       speakerCount: speakers.size,
       audio: meta.audio !== undefined ? normalizeAudioMeta(meta.audio) : existing.audio,
       audioRefined: true,
       audioRefinedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      summary: resetSummary,
+    };
+    items[index] = updated;
+    await this.persist(items);
+    return updated;
+  }
+
+  async restoreOriginalSegments(id) {
+    if (typeof id !== 'string' || !id) return null;
+    const items = await this.load();
+    const index = items.findIndex(item => item.id === id);
+    if (index === -1) return null;
+    const existing = items[index];
+    if (!Array.isArray(existing.originalSegments) || existing.originalSegments.length === 0) return null;
+    const segments = existing.originalSegments;
+    const speakers = new Set(segments.map(s => s.speaker).filter(s => s !== null));
+    const activeLevel = normalizeSummaryLevel(existing.summary?.level || DEFAULT_SUMMARY_LEVEL);
+    const resetSummary = sanitizeSummary({ level: activeLevel, status: 'pending', levels: {} });
+    const updated = {
+      ...existing,
+      duration: existing.originalDuration > 0 ? existing.originalDuration : existing.duration,
+      segments,
+      originalSegments: [],
+      originalDuration: 0,
+      captionCount: segments.length,
+      speakerCount: speakers.size,
+      audioRefined: false,
+      audioRefinedAt: '',
       updatedAt: new Date().toISOString(),
       summary: resetSummary,
     };

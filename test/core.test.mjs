@@ -2483,3 +2483,199 @@ test('parseOfflineTranscriptResponse and transcribeAudioOffline handle multi-chu
   assert.equal(result.segments[1].end, 184.8);
   assert.equal(progressEvents.at(-1).percent, 100);
 });
+
+test('parseOfflineTranscriptResponse repairs MMSS numeric drift, preserves valid seconds, and clamps to clip duration', () => {
+  const drifted = JSON.stringify({
+    segments: [
+      { start: 0.98, end: 1.05, speaker: 0, language: 'en', text: 'Never mind.' },
+      { start: 56.51, end: 58.9, speaker: 1, language: 'en', text: 'Reed!' },
+      { start: 105.51, end: 125.75, speaker: 1, language: 'en', text: 'Multiverse line.' },
+      { start: 157.08, end: 204.99, speaker: 2, language: 'en', text: 'Paul Rudd intro.' },
+      { start: 236.0, end: 303.88, speaker: 3, language: 'en', text: 'Closing answer.' },
+    ],
+  });
+  const fixed = parseOfflineTranscriptResponse(drifted, 'en', 0, 183.24);
+  assert.equal(fixed[0].start, 0.98);
+  assert.equal(fixed[1].start, 56.51);
+  assert.equal(fixed[2].start, 65.51);
+  assert.equal(fixed[2].end, 85.75);
+  assert.equal(fixed[3].start, 117.08);
+  assert.equal(fixed[3].end, 124.99);
+  assert.equal(fixed[4].start, 156.0);
+  assert.equal(fixed[4].end, 183.24);
+
+  const validMmssStr = parseOfflineTranscriptResponse(
+    JSON.stringify({ segments: [{ start: '01:05', end: '04:00', speaker: 0, language: 'en', text: 'Clamped.' }] }),
+    'en',
+    0,
+    183.24,
+  );
+  assert.equal(validMmssStr[0].start, 65);
+  assert.equal(validMmssStr[0].end, 183.24);
+
+  const validSeconds = parseOfflineTranscriptResponse(
+    JSON.stringify({ segments: [{ start: 65, end: 120, speaker: 0, language: 'en', text: 'Normal seconds.' }] }),
+    'en',
+    0,
+    180,
+  );
+  assert.equal(validSeconds[0].start, 65);
+  assert.equal(validSeconds[0].end, 120);
+});
+
+test('splitWavIntoChunks defaults to 75s chunks and transcribeAudioOffline runs 2-stage pipeline with blip filtering', async () => {
+  const sr = 16000;
+  const totalSec = 183;
+  const pcm183 = new Uint8Array(sr * totalSec * 2);
+  const defaultChunks = splitWavIntoChunks(encodeWav(pcm183, sr, 1));
+  assert.ok(defaultChunks.length >= 2, `expected >= 2 default 75s chunks for 183s WAV, got ${defaultChunks.length}`);
+
+  const chunkA = { bytes: encodeWav(new Uint8Array(3200), 16000, 1), startSec: 0, durationSec: 70, mimeType: 'audio/wav' };
+  const calls = [];
+  const progressEvents = [];
+
+  const result = await transcribeAudioOffline({
+    chunks: [chunkA],
+    source: 'en',
+    target: 'vi',
+    model: 'gemini-3.8-flash',
+    fallbackModels: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+    key: 'gem-key',
+    retryDelayMs: 5,
+    onProgress: p => progressEvents.push(p),
+    fetchImpl: async (url, options) => {
+      const body = JSON.parse(options.body);
+      calls.push({ url: String(url), system: body.systemInstruction.parts[0].text, parts: body.contents[0].parts });
+      if (calls.length === 1) {
+        return new Response(JSON.stringify({
+          candidates: [{
+            content: {
+              parts: [{
+                text: JSON.stringify({
+                  segments: [
+                    { start: '00:01', end: '00:01.07', speaker: 0, language: 'en', text: 'Never mind.' },
+                    { start: '00:02', end: '00:02.30', speaker: 0, language: 'en', text: 'Never mind.' },
+                    { start: '00:10', end: '00:14', speaker: 0, language: 'en', text: 'Which MCU character has the best hair?' },
+                    { start: '00:14.2', end: '00:14.8', speaker: 1, language: 'en', text: 'Thor.' },
+                  ],
+                }),
+              }],
+            },
+          }],
+        }));
+      }
+      const userJson = JSON.parse(body.contents[0].parts[0].text.split('\n').slice(1).join('\n'));
+      assert.equal(userJson.segments.length, 2);
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                translations: [
+                  { id: 'seg-off-1', translation: 'Nhân vật MCU nào có mái tóc đẹp nhất?' },
+                  { id: 'seg-off-2', translation: 'Thor.' },
+                ],
+              }),
+            }],
+          },
+        }],
+      }));
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].system, /NEVER combine two different speakers/i);
+  assert.match(calls[0].system, /"MM:SS"/);
+  assert.equal(result.segments.length, 2);
+  assert.equal(result.segments[0].text, 'Which MCU character has the best hair?');
+  assert.equal(result.segments[0].translation, 'Nhân vật MCU nào có mái tóc đẹp nhất?');
+  assert.equal(result.segments[1].speaker, 1);
+  assert.equal(result.segments[1].text, 'Thor.');
+  assert.equal(result.segments[1].translation, 'Thor.');
+  assert.ok(progressEvents.some(p => p.stage === 'transcribing'));
+  assert.ok(progressEvents.some(p => p.stage === 'translating'));
+  assert.equal(progressEvents.at(-1).percent, 100);
+
+  // Same-language source === target skips Stage 2 translation call.
+  let sameLangCalls = 0;
+  const sameRes = await transcribeAudioOffline({
+    chunks: [chunkA],
+    source: 'en',
+    target: 'en',
+    key: 'gem-key',
+    fetchImpl: async () => {
+      sameLangCalls++;
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                segments: [{ start: '00:05', end: '00:08', speaker: 0, language: 'en', text: 'Hello everyone.' }],
+              }),
+            }],
+          },
+        }],
+      }));
+    },
+  });
+  assert.equal(sameLangCalls, 1);
+  assert.equal(sameRes.segments[0].translation, 'Hello everyone.');
+});
+
+test('summarizeConversation immediately falls back on TimeoutError and formats exhausted timeouts cleanly', async () => {
+  const attempted = [];
+  const res = await summarizeConversation({
+    segments: [{ id: 's1', text: 'Hello world', translation: 'Xin chào thế giới', speaker: 0, language: 'en', start: 0, end: 5 }],
+    source: 'en',
+    target: 'vi',
+    level: 'standard',
+    model: 'gemini-3.8-flash',
+    fallbackModels: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+    key: 'gem-key',
+    retryDelayMs: 5,
+    fetchImpl: async url => {
+      const m = /models\/([^:]+):generateContent/.exec(String(url));
+      const modelName = decodeURIComponent(m?.[1] || '');
+      attempted.push(modelName);
+      if (attempted.length === 1) {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      }
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                title: 'Fallback Summary',
+                overview: 'Recovered via faster fallback model.',
+                sections: [],
+                keyPoints: ['Switched immediately'],
+                actionItems: [],
+                openQuestions: [],
+              }),
+            }],
+          },
+        }],
+      }));
+    },
+  });
+
+  assert.deepEqual(attempted, ['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+  assert.equal(res.title, 'Fallback Summary');
+  assert.equal(res.status, 'ready');
+
+  await assert.rejects(
+    () => summarizeConversation({
+      segments: [{ id: 's1', text: 'Hello', translation: 'Xin chào', speaker: 0, language: 'en', start: 0, end: 2 }],
+      source: 'en',
+      target: 'vi',
+      model: 'gemini-3.8-flash',
+      fallbackModels: ['gemini-3.5-flash-lite'],
+      key: 'gem-key',
+      retryDelayMs: 5,
+      fetchImpl: async () => {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      },
+    }),
+    /took too long/i,
+  );
+});

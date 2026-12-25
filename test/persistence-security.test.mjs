@@ -442,6 +442,26 @@ test('SessionAudioRecorder encodes WAV, discards short clips, and AudioStore + H
   assert.equal(updated.captionCount, 2);
   assert.equal(updated.speakerCount, 2);
   assert.equal(updated.summary.status, 'pending');
+  assert.equal(updated.originalSegments.length, 1);
+  assert.equal(updated.originalSegments[0].text, 'old');
+  assert.equal(updated.originalDuration, 1.5);
+
+  const updatedAgain = await historyStore.updateSegments('conv-ios-1', [
+    { text: '두번째', translation: 'Second', speaker: 0, language: 'ko', start: 0, end: 8 },
+  ]);
+  assert.equal(updatedAgain.originalSegments.length, 1);
+  assert.equal(updatedAgain.originalSegments[0].text, 'old');
+
+  const restored = await historyStore.restoreOriginalSegments('conv-ios-1');
+  assert.equal(restored.audioRefined, false);
+  assert.equal(restored.audioRefinedAt, '');
+  assert.equal(restored.segments.length, 1);
+  assert.equal(restored.segments[0].text, 'old');
+  assert.equal(restored.duration, 1.5);
+  assert.deepEqual(restored.originalSegments, []);
+  assert.equal(restored.originalDuration, 0);
+  assert.equal(restored.summary.status, 'pending');
+  assert.equal(await historyStore.restoreOriginalSegments('conv-ios-1'), null);
 
   // Save 2 more newer chats -> evicts conv-ios-1 and triggers onRemove -> deletes audio
   await historyStore.save({ id: 'conv-ios-2', title: 'iOS Chat 2', endedAt: '2026-12-20T11:00:00.000Z', segments: [{ id: 's2', text: '2', start: 0, end: 1 }] });

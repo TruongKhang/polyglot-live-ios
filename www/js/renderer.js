@@ -274,6 +274,18 @@ function pauseSummaryAudio() {
   try { player.pause(); } catch {}
 }
 
+function syncRestoreOriginalButton(record) {
+  const btn = $('restore-original-button');
+  if (!btn) return;
+  const canRestore = Boolean(
+    record?.audioRefined
+    && Array.isArray(record?.originalSegments)
+    && record.originalSegments.length > 0,
+  );
+  btn.hidden = !canRestore;
+  btn.disabled = refiningAudio || downloadingAudio;
+}
+
 function clearSummaryAudio() {
   const player = $('summary-audio-player');
   if (player) {
@@ -290,6 +302,7 @@ function clearSummaryAudio() {
   if ($('summary-refined-badge')) $('summary-refined-badge').hidden = true;
   if ($('summary-audio-progress')) $('summary-audio-progress').hidden = true;
   if ($('download-audio-button')) $('download-audio-button').hidden = true;
+  if ($('restore-original-button')) $('restore-original-button').hidden = true;
   if (player) player.hidden = false;
 }
 
@@ -385,7 +398,7 @@ async function decodeAudioForOffline(rawBytes, mimeType = 'audio/wav') {
     const copy = rawBytes.slice().buffer;
     const decoded = await ctx.decodeAudioData(copy);
     const durationSec = Number(decoded.duration.toFixed(2));
-    if (durationSec <= 180 && rawBytes.byteLength <= 10 * 1024 * 1024) {
+    if (durationSec <= 75 && rawBytes.byteLength <= 10 * 1024 * 1024) {
       return { durationSec, chunks: null };
     }
     const targetRate = 16000;
@@ -398,9 +411,9 @@ async function decodeAudioForOffline(rawBytes, mimeType = 'audio/wav') {
     const rendered = await offline.startRendering();
     const pcm = rendered.getChannelData(0);
 
-    const targetFrames = 180 * targetRate;
-    const searchFrames = 12 * targetRate;
-    const minFrames = 15 * targetRate;
+    const targetFrames = 75 * targetRate;
+    const searchFrames = 10 * targetRate;
+    const minFrames = 12 * targetRate;
     const winFrames = Math.round(0.25 * targetRate);
     const chunks = [];
     let cursor = 0;
@@ -466,6 +479,7 @@ async function loadSummaryAudio(record) {
       $('summary-refined-badge').hidden = !record.audioRefined;
       $('improve-audio-button').disabled = refiningAudio || downloadingAudio;
       $('export-audio-button').disabled = downloadingAudio;
+      syncRestoreOriginalButton(record);
       bar.hidden = false;
       return;
     }
@@ -480,6 +494,7 @@ async function loadSummaryAudio(record) {
     $('summary-refined-badge').hidden = !record.audioRefined;
     $('improve-audio-button').disabled = refiningAudio;
     $('export-audio-button').disabled = false;
+    syncRestoreOriginalButton(record);
     bar.hidden = false;
   } catch {
     clearSummaryAudio();
@@ -885,9 +900,16 @@ api.onEvent(event => {
   } else if (event.type === 'history-updated') {
     void refreshHistoryList();
   } else if (event.type === 'refine-progress') {
-    const label = event.chunkCount > 1
-      ? `Transcribing audio part ${Math.min(event.chunkIndex + 1, event.chunkCount)} of ${event.chunkCount} (${event.percent || 0}%)…`
-      : 'Transcribing and translating audio with Gemini…';
+    let label;
+    if (event.stage === 'translating') {
+      label = event.batchCount > 1
+        ? `Translating dialogue batch ${event.batchIndex || 1} of ${event.batchCount} (${event.percent || 0}%)…`
+        : `Translating dialogue with full context (${event.percent || 0}%)…`;
+    } else {
+      label = event.chunkCount > 1
+        ? `Transcribing audio part ${Math.min(event.chunkIndex + 1, event.chunkCount)} of ${event.chunkCount} (${event.percent || 0}%)…`
+        : 'Transcribing audio with Gemini…';
+    }
     if (importingAudio && $('history-import-progress-text')) {
       $('history-import-progress').hidden = false;
       $('history-import-progress-text').textContent = label;
@@ -1303,6 +1325,7 @@ function renderSummary(record, preferredLevel) {
   if ($('summary-refined-badge')) {
     $('summary-refined-badge').hidden = !record.audioRefined;
   }
+  syncRestoreOriginalButton(record);
 
   for (const btn of document.querySelectorAll('.summary-level-tab')) {
     const tabLevel = btn.dataset.summaryLevel;
@@ -1503,6 +1526,7 @@ async function improveSummaryFromAudio() {
   refiningAudio = true;
   $('improve-audio-button').disabled = true;
   $('export-audio-button').disabled = true;
+  if ($('restore-original-button')) $('restore-original-button').disabled = true;
   $('summary-audio-progress').hidden = false;
   $('summary-audio-progress-text').textContent = 'Re-transcribing saved audio with Gemini…';
   try {
@@ -1511,8 +1535,8 @@ async function improveSummaryFromAudio() {
     const isNonWav = audioMeta && audioMeta.ext !== 'wav' && audioMeta.mimeType !== 'audio/wav';
     const isLarge = audioMeta && (
       (audioMeta.sizeBytes || 0) > 10 * 1024 * 1024
-      || (audioMeta.durationSec || 0) > 180
-      || (activeSummary.duration || 0) > 180
+      || (audioMeta.durationSec || 0) > 75
+      || (activeSummary.duration || 0) > 75
     );
     if (isNonWav && isLarge && typeof api.getAudioBytes === 'function') {
       $('summary-audio-progress-text').textContent = 'Preparing large audio file for offline transcription…';
@@ -1540,6 +1564,7 @@ async function improveSummaryFromAudio() {
     refiningAudio = false;
     if ($('improve-audio-button')) $('improve-audio-button').disabled = false;
     if ($('export-audio-button')) $('export-audio-button').disabled = false;
+    syncRestoreOriginalButton(activeSummary);
     if ($('summary-audio-progress')) $('summary-audio-progress').hidden = true;
   }
 }
@@ -1879,6 +1904,26 @@ $('export-audio-button')?.addEventListener('click', async () => {
     const ok = await api.exportAudio(activeSummary.id);
     if (ok) toast('Audio exported.');
   } catch (error) { toast(error.message, true); }
+});
+$('restore-original-button')?.addEventListener('click', async () => {
+  if (!activeSummary?.id || refiningAudio) return;
+  const targetId = activeSummary.id;
+  const targetLevel = activeSummaryLevel || config?.summaryLevel || 'standard';
+  if ($('restore-original-button')) $('restore-original-button').disabled = true;
+  try {
+    const restored = await api.restoreOriginalScript(targetId);
+    if (activeSummary?.id === targetId && restored) {
+      renderSummary(restored, targetLevel);
+      void loadSummaryAudio(restored);
+      await refreshHistoryList();
+      toast('Restored original live script. Refreshing summary…');
+      await requestSummaryLevel(restored, targetLevel, { force: true });
+    }
+  } catch (error) {
+    toast(error.message || 'Could not restore original script.', true);
+  } finally {
+    syncRestoreOriginalButton(activeSummary);
+  }
 });
 $('improve-audio-button')?.addEventListener('click', () => {
   void improveSummaryFromAudio();
