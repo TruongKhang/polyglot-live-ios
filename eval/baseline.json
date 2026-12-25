@@ -4,22 +4,22 @@
   "updatedAt": "2026-12-25T12:05:44.580Z",
   "capability": {
     "overallScore": 58.22,
-    "overallMinScore": 53.22,
-    "overallMaxDrop": 2,
+    "overallMinScore": 58.22,
+    "overallMaxDrop": 0,
     "dimensions": {
       "acoustic_headroom": {
         "name": "Acoustic Headroom (Hard)",
         "weight": 0.5,
         "score": 81.32,
-        "minScore": 76.32,
-        "maxDrop": 2.5
+        "minScore": 81.32,
+        "maxDrop": 0
       },
       "unseen_hygiene_holdout": {
         "name": "Unseen Hygiene Holdout",
         "weight": 0.5,
         "score": 35.12,
-        "minScore": 30.12,
-        "maxDrop": 2.5
+        "minScore": 35.12,
+        "maxDrop": 0
       }
     }
   }

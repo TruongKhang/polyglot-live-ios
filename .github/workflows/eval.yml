@@ -1,4 +1,4 @@
-name: Polyglot Live Evaluation
+name: Polyglot Live CI & Eval
 
 on:
   push:
@@ -6,11 +6,22 @@ on:
       - main
       - master
   pull_request:
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
+concurrency:
+  group: ci-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
-  full-app-eval:
-    name: Full-App Evaluation (8 Dimensions)
+  code-checks:
+    name: Code & Unit Checks
     runs-on: ubuntu-latest
 
     steps:
@@ -25,8 +36,50 @@ jobs:
       - name: Run syntax & JSON checks
         run: npm run check
 
-      - name: Run 8-dimension eval with baseline regression gate
-        run: node eval/run-eval.mjs
+      - name: Run repo hygiene & secret scan
+        run: node scripts/ci-hygiene.mjs
+
+      - name: Run unit test suite
+        run: npm run test:unit
+
+  eval-gate:
+    name: Eval Gate (No Regressions)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Extract base branch eval baseline
+        id: base-baseline
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="${{ github.base_ref }}"
+            git fetch origin "$BASE_REF" --depth=1 || true
+            if git show "origin/${BASE_REF}:eval/baseline.json" > /tmp/base-baseline.json 2>/dev/null; then
+              echo "Loaded base baseline from origin/${BASE_REF}:eval/baseline.json"
+            else
+              echo "No baseline on origin/${BASE_REF}; using PR eval/baseline.json"
+              cp eval/baseline.json /tmp/base-baseline.json
+            fi
+          else
+            cp eval/baseline.json /tmp/base-baseline.json
+          fi
+
+      - name: Run strict non-regression eval gate
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node eval/run-eval.mjs --strict --baseline /tmp/base-baseline.json --verify-pr-baseline eval/baseline.json
+          else
+            node eval/run-eval.mjs --strict --baseline eval/baseline.json
+          fi
 
       - name: Publish scorecard to job summary
         if: always()
@@ -44,3 +97,55 @@ jobs:
             eval/latest-report.md
             eval/latest-report.json
           if-no-files-found: warn
+
+      - name: Post or update PR eval scorecard comment
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const marker = '<!-- polyglot-eval-scorecard -->';
+            const baseRef = context.payload.pull_request?.base?.ref || 'main';
+            let passed = false;
+            let reportMd = '_Evaluation report was not generated (check workflow logs)._';
+            if (fs.existsSync('eval/latest-report.json')) {
+              const report = JSON.parse(fs.readFileSync('eval/latest-report.json', 'utf8'));
+              passed = report.comparison ? Boolean(report.comparison.passed) : Boolean(report.passed);
+            }
+            if (fs.existsSync('eval/latest-report.md')) {
+              reportMd = fs.readFileSync('eval/latest-report.md', 'utf8').trim();
+            }
+            const header = passed
+              ? `## ✅ Eval Gate PASSED — No Score Regressions vs \`${baseRef}\``
+              : `## ❌ Eval Gate FAILED — Regression or Check Failure`;
+            const body = [
+              marker,
+              header,
+              '',
+              reportMd,
+              '',
+              `_Enforced policy: strict zero-regression (\`maxDrop = 0\`) against \`origin/${baseRef}:eval/baseline.json\` + baseline ratchet integrity._`,
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }

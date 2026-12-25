@@ -31,10 +31,29 @@ Workspace instructions for Antigravity and coding agents working in this reposit
   ```bash
   npm run check
   ```
-- Run automated tests (77 tests across unit, workflow, packaging, and viewport suites):
+- Run automated tests (full unit, drive-sync, workflow, packaging, eval, and viewport suites):
   ```bash
   npm test
   ```
+- Run strict zero-regression eval (`maxDrop = 0`):
+  ```bash
+  npm run eval:strict
+  ```
+- Windows PowerShell PR helper:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 start feat/my-change
+  powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 verify
+  powershell -ExecutionPolicy Bypass -File .\scripts\pr-workflow.ps1 push
+  ```
+
+## Feature & PR Workflow (Mandatory)
+For every new feature, bug fix, refactor, or improvement:
+1. **Branch from up-to-date `main`** — never commit features directly to `main`. Use clear branch prefixes: `feat/<slug>`, `fix/<slug>`, `perf/<slug>`, `eval/<slug>`, `chore/<slug>`.
+2. **Implement & add/update tests** — maintain 100% parity with the Desktop Electron app (`polyglot-live`) where applicable.
+3. **Verify locally with strict eval against `origin/main`'s baseline** — run `scripts/pr-workflow.ps1 verify` (or `scripts/pr-workflow.sh verify`), which runs syntax/JSON checks, `scripts/ci-hygiene.mjs`, and `eval/run-eval.mjs --strict --baseline <origin/main baseline> --verify-pr-baseline eval/baseline.json`. All CI Gate suites must pass and **no eval score may get worse** (`delta >= 0.00`).
+4. **Ratchet baseline only upward** — if capability scores genuinely improved (never by memorizing or gaming `unseen_hygiene_holdout`), run `node eval/run-eval.mjs --update-baseline` and re-verify `--strict`.
+5. **Push branch & open a PR targeting `main`** — use `.github/pull_request_template.md`.
+6. **Wait for green CIs before merging** — `Code & Unit Checks`, `Eval Gate (No Regressions)`, and `Build Unsigned iOS IPA (iPhone 13-17)` must all pass with zero eval regressions. Human review is optional; merge once CIs are green.
 
 ## Security Rules
 - **Never** commit, log, print, or persist plaintext API keys (Gemini, Groq, Deepgram, Soniox).

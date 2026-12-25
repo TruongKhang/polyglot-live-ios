@@ -293,7 +293,8 @@ export function computeWeightedScore(dimensions) {
   return Number((weightedSum / totalWeight).toFixed(2));
 }
 
-export function compareAgainstBaseline(report, baseline) {
+export function compareAgainstBaseline(report, baseline, options = {}) {
+  const strict = Boolean(options?.strict);
   if (report?.capability && Array.isArray(report.capability.dimensions)) {
     const dimComparisons = {};
     const regressions = [];
@@ -313,42 +314,92 @@ export function compareAgainstBaseline(report, baseline) {
       });
     }
 
+    const reportDimIds = new Set();
     for (const dim of report.capability.dimensions) {
+      reportDimIds.add(dim.id);
       const base = baseDims[dim.id];
       const baseScore = Number.isFinite(base?.score) ? base.score : null;
-      const minScore = Number.isFinite(base?.minScore) ? base.minScore : 0;
-      const maxDrop = Number.isFinite(base?.maxDrop) ? base.maxDrop : 2.5;
+      const effectiveMinScore = (strict && baseScore !== null)
+        ? baseScore
+        : (Number.isFinite(base?.minScore) ? base.minScore : 0);
+      const effectiveMaxDrop = strict
+        ? 0
+        : (Number.isFinite(base?.maxDrop) ? base.maxDrop : 2.5);
       const delta = baseScore !== null ? Number((dim.score - baseScore).toFixed(2)) : null;
+      const drop = baseScore !== null ? Number((baseScore - dim.score).toFixed(4)) : 0;
       const headroom = Number((100 - dim.score).toFixed(2));
-      const belowFloor = baseScore !== null && dim.score < minScore;
-      const droppedTooMuch = baseScore !== null && (baseScore - dim.score) > maxDrop;
+      const belowFloor = baseScore !== null && dim.score < effectiveMinScore;
+      const droppedTooMuch = baseScore !== null && drop > effectiveMaxDrop;
       const failed = belowFloor || droppedTooMuch;
 
       const reasons = [];
-      if (belowFloor) reasons.push(`score ${dim.score.toFixed(2)} < floor ${minScore}`);
-      if (droppedTooMuch) reasons.push(`dropped ${(baseScore - dim.score).toFixed(2)} > maxDrop ${maxDrop}`);
+      if (strict && failed) {
+        reasons.push(`score ${dim.score.toFixed(2)} < baseline ${baseScore.toFixed(2)} (strict no-regression)`);
+      } else {
+        if (belowFloor) reasons.push(`score ${dim.score.toFixed(2)} < floor ${effectiveMinScore}`);
+        if (droppedTooMuch) reasons.push(`dropped ${(baseScore - dim.score).toFixed(2)} > maxDrop ${effectiveMaxDrop}`);
+      }
 
-      dimComparisons[dim.id] = { baseScore, minScore, maxDrop, delta, headroom, belowFloor, droppedTooMuch, failed, reasons };
+      dimComparisons[dim.id] = {
+        baseScore,
+        minScore: effectiveMinScore,
+        maxDrop: effectiveMaxDrop,
+        delta,
+        headroom,
+        belowFloor,
+        droppedTooMuch,
+        failed,
+        reasons,
+      };
       if (failed) regressions.push({ id: dim.id, name: dim.name, score: dim.score, baseScore, delta, reasons });
       else if (delta !== null && delta > 0) improvements.push({ id: dim.id, name: dim.name, score: dim.score, baseScore, delta });
     }
 
+    for (const [baseDimId, baseDim] of Object.entries(baseDims)) {
+      if (!reportDimIds.has(baseDimId)) {
+        regressions.push({
+          id: baseDimId,
+          name: baseDim?.name || baseDimId,
+          score: null,
+          baseScore: Number.isFinite(baseDim?.score) ? baseDim.score : null,
+          delta: null,
+          reasons: ['missing baseline dimension in eval report'],
+        });
+      }
+    }
+
     const baseOverall = Number.isFinite(baseCap.overallScore) ? baseCap.overallScore : null;
-    const overallMinScore = Number.isFinite(baseCap.overallMinScore) ? baseCap.overallMinScore : 0;
-    const overallMaxDrop = Number.isFinite(baseCap.overallMaxDrop) ? baseCap.overallMaxDrop : 2.0;
+    const rawOverallMinScore = Number.isFinite(baseCap.overallMinScore) ? baseCap.overallMinScore : 0;
+    const rawOverallMaxDrop = Number.isFinite(baseCap.overallMaxDrop) ? baseCap.overallMaxDrop : 2.0;
+    const effectiveOverallMin = (strict && baseOverall !== null) ? baseOverall : rawOverallMinScore;
+    const effectiveOverallMaxDrop = strict ? 0 : rawOverallMaxDrop;
     const overallDelta = baseOverall !== null ? Number((report.capability.overallScore - baseOverall).toFixed(2)) : null;
-    if (baseOverall !== null && report.capability.overallScore < overallMinScore) {
-      regressions.push({ id: 'overall', name: 'Overall Capability Score', score: report.capability.overallScore, baseScore: baseOverall, delta: overallDelta, reasons: [`overall ${report.capability.overallScore.toFixed(2)} < floor ${overallMinScore}`] });
-    } else if (baseOverall !== null && (baseOverall - report.capability.overallScore) > overallMaxDrop) {
-      regressions.push({ id: 'overall', name: 'Overall Capability Score', score: report.capability.overallScore, baseScore: baseOverall, delta: overallDelta, reasons: [`overall dropped ${(baseOverall - report.capability.overallScore).toFixed(2)} > maxDrop ${overallMaxDrop}`] });
+    const overallDrop = baseOverall !== null ? Number((baseOverall - report.capability.overallScore).toFixed(4)) : 0;
+    const overallBelowFloor = baseOverall !== null && report.capability.overallScore < effectiveOverallMin;
+    const overallDroppedTooMuch = baseOverall !== null && overallDrop > effectiveOverallMaxDrop;
+    if (overallBelowFloor || overallDroppedTooMuch) {
+      const reason = strict
+        ? `overall ${report.capability.overallScore.toFixed(2)} < baseline ${baseOverall.toFixed(2)} (strict no-regression)`
+        : overallBelowFloor
+          ? `overall ${report.capability.overallScore.toFixed(2)} < floor ${effectiveOverallMin}`
+          : `overall dropped ${(baseOverall - report.capability.overallScore).toFixed(2)} > maxDrop ${effectiveOverallMaxDrop}`;
+      regressions.push({
+        id: 'overall',
+        name: 'Overall Capability Score',
+        score: report.capability.overallScore,
+        baseScore: baseOverall,
+        delta: overallDelta,
+        reasons: [reason],
+      });
     }
 
     return {
       schemaVersion: 2,
+      strict,
       passed: regressions.length === 0 && (report.ciGate ? report.ciGate.passed : true),
       baseOverall,
-      overallMinScore,
-      overallMaxDrop,
+      overallMinScore: effectiveOverallMin,
+      overallMaxDrop: effectiveOverallMaxDrop,
       overallDelta,
       regressions,
       improvements,
@@ -403,6 +454,59 @@ export function compareAgainstBaseline(report, baseline) {
   };
 }
 
+export function validateBaselineRatchet(report, prBaseline, baseBaseline) {
+  const issues = [];
+  if (prBaseline?.schemaVersion !== 2 || !prBaseline?.capability || typeof prBaseline.capability !== 'object') {
+    issues.push('eval/baseline.json must use schemaVersion 2 with a capability object');
+    return { passed: false, issues };
+  }
+
+  const baseCap = baseBaseline?.capability || {};
+  const prCap = prBaseline.capability;
+  const actualCap = report?.capability || {};
+
+  if (!Number.isFinite(prCap.overallScore)) {
+    issues.push('eval/baseline.json missing numeric capability.overallScore');
+  } else {
+    if (Number.isFinite(baseCap.overallScore) && prCap.overallScore < baseCap.overallScore) {
+      issues.push(`eval/baseline.json lowered overallScore (${prCap.overallScore} < base ${baseCap.overallScore})`);
+    }
+    if (Number.isFinite(actualCap.overallScore) && prCap.overallScore > actualCap.overallScore) {
+      issues.push(`eval/baseline.json overallScore (${prCap.overallScore}) exceeds measured score (${actualCap.overallScore})`);
+    }
+  }
+  if (Number.isFinite(baseCap.overallMaxDrop) && Number.isFinite(prCap.overallMaxDrop) && prCap.overallMaxDrop > baseCap.overallMaxDrop) {
+    issues.push(`eval/baseline.json loosened overallMaxDrop (${prCap.overallMaxDrop} > base ${baseCap.overallMaxDrop})`);
+  }
+
+  const prDims = prCap.dimensions || {};
+  const baseDims = baseCap.dimensions || {};
+  const actualById = new Map((actualCap.dimensions || []).map(d => [d.id, d]));
+
+  for (const [id, baseDim] of Object.entries(baseDims)) {
+    const prDim = prDims[id];
+    if (!prDim || !Number.isFinite(prDim.score)) {
+      issues.push(`eval/baseline.json removed required dimension "${id}"`);
+      continue;
+    }
+    if (Number.isFinite(baseDim?.score) && prDim.score < baseDim.score) {
+      issues.push(`eval/baseline.json lowered "${id}" (${prDim.score} < base ${baseDim.score})`);
+    }
+    if (Number.isFinite(baseDim?.maxDrop) && Number.isFinite(prDim.maxDrop) && prDim.maxDrop > baseDim.maxDrop) {
+      issues.push(`eval/baseline.json loosened "${id}" maxDrop (${prDim.maxDrop} > base ${baseDim.maxDrop})`);
+    }
+  }
+
+  for (const [id, prDim] of Object.entries(prDims)) {
+    const actualDim = actualById.get(id);
+    if (actualDim && Number.isFinite(prDim?.score) && prDim.score > actualDim.score) {
+      issues.push(`eval/baseline.json "${id}" (${prDim.score}) exceeds measured score (${actualDim.score})`);
+    }
+  }
+
+  return { passed: issues.length === 0, issues };
+}
+
 function formatDelta(delta) {
   if (delta === null || delta === undefined || !Number.isFinite(delta)) return '—';
   if (delta > 0) return `+${delta.toFixed(2)}`;
@@ -415,6 +519,8 @@ export function formatConsoleTable(report, comparison = null) {
   const header = `Polyglot Live Evaluation — ${report.target.toUpperCase()} (${report.mode})`;
   lines.push(header);
   lines.push('='.repeat(header.length));
+  if (comparison?.strict) lines.push('Policy: Strict no-regression (maxDrop = 0)');
+  if (comparison?.baselineAudit) lines.push(`Baseline Integrity: ${comparison.baselineAudit.passed ? 'PASS' : 'FAIL'}`);
 
   if (report.ciGate && report.capability) {
     const gatePassCount = report.ciGate.checks.filter(c => c.passed).length;
@@ -507,6 +613,8 @@ export function formatMarkdownReport(report, comparison = null) {
     `- **Status:** **${overallStatus}**`,
     `- **Duration:** ${report.durationMs} ms`,
   ];
+  if (comparison?.strict) lines.push(`- **Policy:** Strict no-regression (\`maxDrop = 0\`)`);
+  if (comparison?.baselineAudit) lines.push(`- **Baseline Integrity:** **${comparison.baselineAudit.passed ? 'PASS' : 'FAIL'}**`);
 
   if (report.ciGate && report.capability) {
     const gatePassCount = report.ciGate.checks.filter(c => c.passed).length;
