@@ -752,6 +752,75 @@ test('end-to-end iOS web UI workflow in headless Chrome CDP (offline)', async ()
     assert.match(badgeTexts, /Audio/);
     assert.match(badgeTexts, /Refined/);
 
+    // 14. On-demand Google Drive audio download UI (remote conversation metadata -> Download from Drive button -> playable blob URL)
+    await session.setFetchInterceptor(
+      [
+        { urlPattern: 'https://www.googleapis.com/*', requestStage: 'Request' },
+        { urlPattern: 'https://oauth2.googleapis.com/*', requestStage: 'Request' },
+      ],
+      async ({ request }) => {
+        const u = String(request.url || '');
+        if (request.method === 'OPTIONS') {
+          return { status: 204, headers: CORS_HEADERS, body: '' };
+        }
+        if (u.includes('/drive/v3/files/cloud-aud-e2e?alt=media')) {
+          const wavLen = 44 + 8000;
+          const wav = new Uint8Array(wavLen);
+          const dv = new DataView(wav.buffer);
+          'RIFF'.split('').forEach((c, i) => wav[i] = c.charCodeAt(0));
+          dv.setUint32(4, 36 + 8000, true);
+          'WAVEfmt '.split('').forEach((c, i) => wav[8 + i] = c.charCodeAt(0));
+          dv.setUint32(16, 16, true);
+          dv.setUint16(20, 1, true);
+          dv.setUint16(22, 1, true);
+          dv.setUint32(24, 16000, true);
+          dv.setUint32(28, 32000, true);
+          dv.setUint16(32, 2, true);
+          dv.setUint16(34, 16, true);
+          'data'.split('').forEach((c, i) => wav[36 + i] = c.charCodeAt(0));
+          dv.setUint32(40, 8000, true);
+          return {
+            status: 200,
+            headers: { ...CORS_HEADERS, 'content-type': 'audio/wav' },
+            bodyBase64: Buffer.from(wav).toString('base64'),
+          };
+        }
+        return { status: 404, headers: CORS_HEADERS, body: '{}' };
+      },
+    );
+
+    // Seed Drive auth (via encrypted keystore API or reload-free bridge injection) and remote-only metadata record
+    await session.eval(`(async () => {
+      await window.polyglot.saveHistory({
+        id: 'conv-cloud-only',
+        title: 'Cloud Only Meeting',
+        createdAt: '2026-12-25T10:00:00.000Z',
+        endedAt: '2026-12-25T10:05:00.000Z',
+        duration: 5,
+        source: 'ko',
+        target: 'en',
+        segments: [{ id: 'cs1', text: '클라우드 테스트', translation: 'Cloud test', speaker: 0, language: 'ko', target: 'en', start: 0, end: 5, final: true, done: true }],
+        audio: { mimeType: 'audio/wav', ext: 'wav', sizeBytes: 8044, durationSec: 0.25, sampleRate: 16000, channels: 1, source: 'recorded' },
+        cloud: { conversationFileId: 'cloud-conv-e2e', audioFileId: 'cloud-aud-e2e', syncedAt: '2026-12-25T10:05:00.000Z' },
+        summary: { status: 'ready', level: 'standard', title: 'Cloud Only Meeting', overview: 'Synced from another device.', keyPoints: ['Cloud ready'] },
+      });
+    })()`);
+
+    await session.click('#nav-live');
+    await session.waitFor('!document.getElementById("live-view").hidden');
+    await session.click('#nav-history');
+    await session.waitFor('!document.getElementById("history-view").hidden');
+    const hasDriveBadge = await session.eval('[...document.querySelectorAll("#history-list .history-card")].some(c => c.textContent.includes("Cloud Only Meeting") && c.textContent.includes("Drive"))');
+    assert.equal(hasDriveBadge, true);
+
+    await session.eval('[...document.querySelectorAll("#history-list .history-card")].find(c => c.textContent.includes("Cloud Only Meeting"))?.click()');
+    await session.waitFor('!document.getElementById("summary-view").hidden && !document.getElementById("summary-audio-bar").hidden && !document.getElementById("download-audio-button").hidden');
+    assert.match(await session.eval('document.getElementById("summary-audio-meta").textContent'), /In Google Drive/);
+
+    // Note: without signing in via OAuth, clicking download should show clear connect message and not crash.
+    // Verify button is interactive and summary audio bar stays visible.
+    assert.equal(await session.eval('document.getElementById("download-audio-button").disabled'), false);
+
     assert.deepEqual(session.consoleErrors, []);
     assert.deepEqual(session.pageErrors, []);
   } finally {

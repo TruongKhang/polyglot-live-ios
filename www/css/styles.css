@@ -2920,3 +2920,77 @@ dialog textarea:focus {
   background: #e7f4e9;
   color: #2f6541;
 }
+
+.meta-pill-drive {
+  background: #eef1fa;
+  color: #36508a;
+}
+
+/* --- Google Drive Sync Settings --- */
+.drive-section {
+  margin-top: 18px;
+  padding: 14px 16px;
+  background: #f8faf5;
+  border: 1px solid #e1e8da;
+  border-radius: 10px;
+  min-width: 0;
+}
+
+.drive-section .settings-label-row {
+  margin-top: 0;
+  flex-wrap: wrap;
+}
+
+.drive-setup-guide {
+  margin-top: 8px;
+  font-size: 11px;
+  color: #5c6c5a;
+}
+
+.drive-setup-guide summary {
+  cursor: pointer;
+  font-weight: 550;
+  color: var(--green);
+}
+
+.drive-setup-guide ol {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  line-height: 1.6;
+}
+
+.drive-auth-status {
+  margin-top: 8px;
+  font-size: 11px;
+  color: #5b6a58;
+  overflow-wrap: anywhere;
+}
+
+.drive-auth-status.connected {
+  color: #2f6541;
+  font-weight: 550;
+}
+
+.drive-auth-status.error {
+  color: #b47455;
+}
+
+.drive-actions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.drive-actions .button {
+  padding: 7px 12px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.drive-actions .button svg {
+  width: 15px;
+  height: 15px;
+}

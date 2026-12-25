@@ -3,9 +3,10 @@ import Capacitor
 import AVFoundation
 import Security
 import UIKit
+import AuthenticationServices
 
 @objc(PolyglotNativePlugin)
-public class PolyglotNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionWebSocketDelegate {
+public class PolyglotNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionWebSocketDelegate, ASWebAuthenticationPresentationContextProviding {
     public let identifier = "PolyglotNativePlugin"
     public let jsName = "PolyglotNative"
     public let pluginMethods: [CAPPluginMethod] = [
@@ -19,8 +20,11 @@ public class PolyglotNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionWebSoc
         CAPPluginMethod(name: "wsClose", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "shareFile", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "openExternal", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setIdleTimerDisabled", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "setIdleTimerDisabled", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "startOAuthSession", returnType: CAPPluginReturnPromise)
     ]
+
+    private var activeAuthSession: ASWebAuthenticationSession?
 
     private let wsQueue = DispatchQueue(label: "com.polyglotlive.ios.ws")
     private var wsTasks: [String: URLSessionWebSocketTask] = [:]
@@ -549,5 +553,59 @@ public class PolyglotNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionWebSoc
             UIApplication.shared.isIdleTimerDisabled = disabled
             call.resolve(["ok": true, "disabled": disabled])
         }
+    }
+
+    // MARK: - Google OAuth (ASWebAuthenticationSession)
+
+    @objc func startOAuthSession(_ call: CAPPluginCall) {
+        guard let urlString = call.getString("url"),
+              urlString.hasPrefix("https://accounts.google.com/"),
+              let authURL = URL(string: urlString) else {
+            call.reject("Invalid Google OAuth URL")
+            return
+        }
+        guard let callbackScheme = call.getString("callbackScheme"), !callbackScheme.isEmpty else {
+            call.reject("Missing OAuth callback scheme")
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.reject("Plugin unavailable")
+                return
+            }
+            let session = ASWebAuthenticationSession(
+                url: authURL,
+                callbackURLScheme: callbackScheme
+            ) { [weak self] callbackURL, error in
+                self?.activeAuthSession = nil
+                if let error = error {
+                    call.reject("Google sign-in failed: \(error.localizedDescription)", nil, error)
+                    return
+                }
+                guard let callbackURL = callbackURL else {
+                    call.reject("Google sign-in did not return a callback URL")
+                    return
+                }
+                call.resolve(["callbackUrl": callbackURL.absoluteString])
+            }
+            session.presentationContextProvider = self
+            session.prefersEphemeralWebBrowserSession = false
+            self.activeAuthSession = session
+            if !session.start() {
+                self.activeAuthSession = nil
+                call.reject("Unable to start Google sign-in session")
+            }
+        }
+    }
+
+    public func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        if let window = bridge?.viewController?.view.window {
+            return window
+        }
+        return UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow } ?? UIWindow()
     }
 }

@@ -123,6 +123,15 @@ function sanitizeSummary(summary) {
   };
 }
 
+function sanitizeCloudMeta(cloud) {
+  if (!cloud || typeof cloud !== 'object' || Array.isArray(cloud)) return null;
+  const conversationFileId = typeof cloud.conversationFileId === 'string' ? cloud.conversationFileId.trim().slice(0, 160) : '';
+  const audioFileId = typeof cloud.audioFileId === 'string' ? cloud.audioFileId.trim().slice(0, 160) : '';
+  const syncedAt = cloud.syncedAt ? sanitizeIsoDate(cloud.syncedAt, '') : '';
+  if (!conversationFileId && !audioFileId && !syncedAt) return null;
+  return { conversationFileId, audioFileId, syncedAt };
+}
+
 function sanitizeConversation(input = {}) {
   const now = new Date().toISOString();
   const id = typeof input.id === 'string' && /^conv-[a-z0-9-]{1,64}$/i.test(input.id)
@@ -141,15 +150,20 @@ function sanitizeConversation(input = {}) {
   const title = (typeof input.title === 'string' && input.title.trim())
     ? input.title.trim().slice(0, 160)
     : (summary.title || 'Conversation');
+  const createdAt = sanitizeIsoDate(input.createdAt, now);
+  const endedAt = sanitizeIsoDate(input.endedAt, now);
+  const updatedAt = sanitizeIsoDate(input.updatedAt, endedAt || createdAt);
   const audio = normalizeAudioMeta(input.audio);
   const audioRefined = input.audioRefined === true;
   const audioRefinedAt = input.audioRefinedAt ? sanitizeIsoDate(input.audioRefinedAt, '') : '';
+  const cloud = sanitizeCloudMeta(input.cloud);
 
   return {
     id,
     title,
-    createdAt: sanitizeIsoDate(input.createdAt, now),
-    endedAt: sanitizeIsoDate(input.endedAt, now),
+    createdAt,
+    endedAt,
+    updatedAt,
     duration: Number.isFinite(input.duration) && input.duration >= 0 ? input.duration : 0,
     source,
     target,
@@ -159,6 +173,7 @@ function sanitizeConversation(input = {}) {
     audio,
     audioRefined,
     audioRefinedAt,
+    cloud,
     summary,
   };
 }
@@ -341,6 +356,7 @@ class HistoryStore {
           title: item.title,
           createdAt: item.createdAt,
           endedAt: item.endedAt,
+          updatedAt: item.updatedAt,
           duration: item.duration,
           source: item.source,
           target: item.target,
@@ -351,6 +367,8 @@ class HistoryStore {
           overview: readyFallback?.overview || item.summary.overview,
           hasAudio: Boolean(item.audio),
           audioRefined: Boolean(item.audioRefined),
+          cloudSynced: Boolean(item.cloud?.conversationFileId),
+          hasCloudAudio: Boolean(item.cloud?.audioFileId),
           searchText: combinedSearch,
         };
       });
@@ -363,7 +381,9 @@ class HistoryStore {
   }
 
   async save(input) {
-    const clean = sanitizeConversation(input);
+    const clean = sanitizeConversation(
+      input && input.updatedAt ? input : { ...input, updatedAt: new Date().toISOString() },
+    );
     const existing = await this.load();
     const items = existing
       .filter(item => item.id !== clean.id)
@@ -391,6 +411,25 @@ class HistoryStore {
       ...existing,
       audio,
       duration: existing.duration > 0 ? existing.duration : (audio?.durationSec || 0),
+      updatedAt: new Date().toISOString(),
+    };
+    items[index] = updated;
+    await this.persist(items);
+    return updated;
+  }
+
+  async updateCloud(id, cloudPatch) {
+    if (typeof id !== 'string' || !id) return null;
+    const items = await this.load();
+    const index = items.findIndex(item => item.id === id);
+    if (index === -1) return null;
+    const existing = items[index];
+    const merged = cloudPatch === null
+      ? null
+      : sanitizeCloudMeta({ ...(existing.cloud || {}), ...(cloudPatch && typeof cloudPatch === 'object' ? cloudPatch : {}) });
+    const updated = {
+      ...existing,
+      cloud: merged,
     };
     items[index] = updated;
     await this.persist(items);
@@ -428,6 +467,7 @@ class HistoryStore {
       audio: meta.audio !== undefined ? normalizeAudioMeta(meta.audio) : existing.audio,
       audioRefined: true,
       audioRefinedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
       summary: resetSummary,
     };
     items[index] = updated;
@@ -448,6 +488,7 @@ class HistoryStore {
     const updated = {
       ...existing,
       title: (nextVariant.status === 'ready' && nextVariant.title) ? nextVariant.title : existing.title,
+      updatedAt: new Date().toISOString(),
       summary,
     };
     items[index] = updated;
@@ -472,4 +513,4 @@ class HistoryStore {
   }
 }
 
-export { HistoryStore, sanitizeConversation, sanitizeSegment, sanitizeSummary, sanitizeSummaryVariant };
+export { HistoryStore, sanitizeConversation, sanitizeSegment, sanitizeSummary, sanitizeSummaryVariant, sanitizeCloudMeta };

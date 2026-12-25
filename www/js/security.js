@@ -6,9 +6,11 @@ const CONVERSATIONS_STORE = 'conversations';
 const KEYSTORE_STORE = 'keystore';
 const RECORDINGS_STORE = 'recordings';
 const RECORD_ID = 'encrypted-keys';
+const DRIVE_RECORD_ID = 'encrypted-drive-auth';
 const CRYPTO_KEY_ID = 'aes-gcm-key';
 const DEFAULT_SERVICE = 'com.polyglotlive.ios.keys';
 const DEFAULT_ACCOUNT = 'api-keys';
+const DRIVE_ACCOUNT = 'google-drive-auth';
 
 const kvCryptoKeyMap = new WeakMap();
 const utf8Encoder = new TextEncoder();
@@ -123,11 +125,22 @@ function createIndexedDbStorage(dbName = DB_NAME) {
     async removeCryptoKey() {
       await deleteEntry(CRYPTO_KEY_ID);
     },
+    async getDriveRecord() {
+      const entry = await getEntry(DRIVE_RECORD_ID);
+      return entry ? entry.payload : null;
+    },
+    async setDriveRecord(payload) {
+      await putEntry({ id: DRIVE_RECORD_ID, payload });
+    },
+    async removeDriveRecord() {
+      await deleteEntry(DRIVE_RECORD_ID);
+    },
   };
 }
 
 function createMemoryStorage() {
   let record = null;
+  let driveRecord = null;
   let cryptoKey = null;
   return {
     async getRecord() {
@@ -138,6 +151,15 @@ function createMemoryStorage() {
     },
     async removeRecord() {
       record = null;
+    },
+    async getDriveRecord() {
+      return driveRecord ? structuredClone(driveRecord) : null;
+    },
+    async setDriveRecord(payload) {
+      driveRecord = structuredClone(payload);
+    },
+    async removeDriveRecord() {
+      driveRecord = null;
     },
     async getCryptoKey() {
       return cryptoKey;
@@ -186,6 +208,20 @@ function normalizeStorageAdapter(storage, dbName) {
       async removeCryptoKey() {
         if (typeof storage.removeCryptoKey === 'function') return storage.removeCryptoKey();
         kvCryptoKeyMap.delete(storage);
+      },
+      async getDriveRecord() {
+        const raw = await storage.getItem(DRIVE_RECORD_ID);
+        if (!raw) return null;
+        if (typeof raw === 'string') {
+          try { return JSON.parse(raw); } catch { return null; }
+        }
+        return raw;
+      },
+      async setDriveRecord(payload) {
+        await storage.setItem(DRIVE_RECORD_ID, JSON.stringify(payload));
+      },
+      async removeDriveRecord() {
+        await storage.removeItem?.(DRIVE_RECORD_ID);
       },
     };
   }
@@ -350,6 +386,94 @@ class EncryptedKeyStore {
       hasDeepgram: false,
       hasGroq: false,
     };
+  }
+
+  async loadDriveAuth() {
+    if (this.hasNativeKeychain()) {
+      try {
+        const res = await this.nativePlugin.loadSecret({
+          service: this.service,
+          account: DRIVE_ACCOUNT,
+        });
+        const raw = typeof res === 'string' ? res : res?.value;
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+
+    try {
+      const record = await this.storage.getDriveRecord?.();
+      if (!record || typeof record.iv !== 'string' || typeof record.ciphertext !== 'string') {
+        return null;
+      }
+      const key = await this.ensureCryptoKey(false);
+      if (!key || !this.crypto?.subtle) return null;
+      const iv = base64ToBytes(record.iv);
+      const ciphertext = base64ToBytes(record.ciphertext);
+      const plainBuffer = await this.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv },
+        key,
+        ciphertext,
+      );
+      const parsed = JSON.parse(utf8Decoder.decode(new Uint8Array(plainBuffer)));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async saveDriveAuth(authObj) {
+    if (!authObj || typeof authObj !== 'object') {
+      await this.clearDriveAuth();
+      return;
+    }
+    const clean = {
+      refreshToken: typeof authObj.refreshToken === 'string' ? authObj.refreshToken : '',
+      accessToken: typeof authObj.accessToken === 'string' ? authObj.accessToken : '',
+      expiresAt: Number.isFinite(authObj.expiresAt) ? authObj.expiresAt : 0,
+      email: typeof authObj.email === 'string' ? authObj.email : '',
+      displayName: typeof authObj.displayName === 'string' ? authObj.displayName : '',
+    };
+    if (!this.isEncryptionAvailable()) {
+      throw new Error('On-device encryption is unavailable for Google Drive sign-in.');
+    }
+    if (this.hasNativeKeychain()) {
+      await this.nativePlugin.saveSecret({
+        service: this.service,
+        account: DRIVE_ACCOUNT,
+        value: JSON.stringify(clean),
+      });
+      return;
+    }
+    const key = await this.ensureCryptoKey(true);
+    const iv = new Uint8Array(12);
+    this.crypto.getRandomValues(iv);
+    const encoded = utf8Encoder.encode(JSON.stringify(clean));
+    const encryptedBuffer = await this.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      encoded,
+    );
+    await this.storage.setDriveRecord?.({
+      v: 1,
+      iv: bytesToBase64(iv),
+      ciphertext: bytesToBase64(new Uint8Array(encryptedBuffer)),
+    });
+  }
+
+  async clearDriveAuth() {
+    if (this.hasNativeKeychain()) {
+      try {
+        await this.nativePlugin.deleteSecret({
+          service: this.service,
+          account: DRIVE_ACCOUNT,
+        });
+      } catch {}
+    }
+    try { await this.storage.removeDriveRecord?.(); } catch {}
   }
 }
 

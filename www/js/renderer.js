@@ -27,6 +27,8 @@ let activeSummaryLevel = 'standard';
 let summaryRequestSeq = 0;
 let refiningAudio = false;
 let importingAudio = false;
+let downloadingAudio = false;
+let driveStatus = { connected: false, email: '', displayName: '', syncing: false, lastSyncAt: '', needsReconnect: false, error: '', folderName: 'Polyglot Live' };
 let currentAudioObjectUrl = '';
 let activeProvider = null;
 let scriptVisible = false;
@@ -287,6 +289,49 @@ function clearSummaryAudio() {
   if ($('summary-audio-meta')) $('summary-audio-meta').textContent = '';
   if ($('summary-refined-badge')) $('summary-refined-badge').hidden = true;
   if ($('summary-audio-progress')) $('summary-audio-progress').hidden = true;
+  if ($('download-audio-button')) $('download-audio-button').hidden = true;
+  if (player) player.hidden = false;
+}
+
+function updateDriveUI() {
+  const connected = Boolean(driveStatus?.connected);
+  const needsReconnect = Boolean(driveStatus?.needsReconnect);
+  const syncing = Boolean(driveStatus?.syncing);
+  if ($('history-sync-button')) {
+    $('history-sync-button').hidden = !connected;
+    $('history-sync-button').disabled = syncing;
+    $('history-sync-button').querySelector('span').textContent = syncing ? 'Syncing…' : 'Sync';
+  }
+  if ($('drive-signin-button')) {
+    $('drive-signin-button').hidden = connected && !needsReconnect;
+    $('drive-signin-button').querySelector('span').textContent = needsReconnect ? 'Reconnect Google' : 'Sign in with Google';
+  }
+  if ($('drive-sync-button')) {
+    $('drive-sync-button').hidden = !connected || needsReconnect;
+    $('drive-sync-button').disabled = syncing;
+    $('drive-sync-button').querySelector('span').textContent = syncing ? 'Syncing…' : 'Sync now';
+  }
+  if ($('drive-signout-button')) {
+    $('drive-signout-button').hidden = !connected;
+  }
+  const statusEl = $('drive-auth-status');
+  if (statusEl) {
+    statusEl.classList.toggle('connected', connected && !needsReconnect && !driveStatus?.error);
+    statusEl.classList.toggle('error', Boolean(needsReconnect || driveStatus?.error));
+    if (syncing) {
+      statusEl.textContent = 'Syncing with Google Drive…';
+    } else if (needsReconnect) {
+      statusEl.textContent = driveStatus.error || 'Google Drive sign-in expired. Please reconnect.';
+    } else if (driveStatus?.error) {
+      statusEl.textContent = driveStatus.error;
+    } else if (connected) {
+      const who = driveStatus.email || driveStatus.displayName || 'Google account';
+      const when = driveStatus.lastSyncAt ? ` · Last synced ${formatShortDate(driveStatus.lastSyncAt)}` : '';
+      statusEl.textContent = `Connected as ${who}${when}`;
+    } else {
+      statusEl.textContent = 'Not connected · recordings stay on this device only';
+    }
+  }
 }
 
 function formatBytes(bytes) {
@@ -400,21 +445,37 @@ async function loadSummaryAudio(record) {
       if (info?.url) api.revokeAudioUrl?.(info.url);
       return;
     }
-    if (!info || !info.url) {
+    if (!info || (!info.url && !info.availableInCloud)) {
       clearSummaryAudio();
       return;
     }
-    if (currentAudioObjectUrl && currentAudioObjectUrl !== info.url) {
-      api.revokeAudioUrl?.(currentAudioObjectUrl);
-    }
-    currentAudioObjectUrl = info.url;
-    player.src = info.url;
     const parts = [
       info.durationSec > 0 ? formatTime(info.durationSec) : '',
       info.ext ? info.ext.toUpperCase() : '',
       info.sizeBytes > 0 ? formatBytes(info.sizeBytes) : '',
       info.source === 'imported' ? 'Imported' : 'Recorded',
     ].filter(Boolean);
+    if (info.availableInCloud && !info.url) {
+      player.removeAttribute('src');
+      player.hidden = true;
+      if ($('download-audio-button')) {
+        $('download-audio-button').hidden = false;
+        $('download-audio-button').disabled = downloadingAudio;
+      }
+      $('summary-audio-meta').textContent = ['In Google Drive', ...parts].join(' · ');
+      $('summary-refined-badge').hidden = !record.audioRefined;
+      $('improve-audio-button').disabled = refiningAudio || downloadingAudio;
+      $('export-audio-button').disabled = downloadingAudio;
+      bar.hidden = false;
+      return;
+    }
+    if ($('download-audio-button')) $('download-audio-button').hidden = true;
+    player.hidden = false;
+    if (currentAudioObjectUrl && currentAudioObjectUrl !== info.url) {
+      api.revokeAudioUrl?.(currentAudioObjectUrl);
+    }
+    currentAudioObjectUrl = info.url;
+    player.src = info.url;
     $('summary-audio-meta').textContent = parts.join(' · ');
     $('summary-refined-badge').hidden = !record.audioRefined;
     $('improve-audio-button').disabled = refiningAudio;
@@ -813,6 +874,16 @@ api.onEvent(event => {
     }
   } else if (event.type === 'notice') {
     toast(event.message, true);
+  } else if (event.type === 'drive-status') {
+    driveStatus = { ...driveStatus, ...event };
+    updateDriveUI();
+  } else if (event.type === 'drive-progress') {
+    if (event.direction === 'download' && activeSummary?.id === event.id && $('summary-audio-progress-text')) {
+      $('summary-audio-progress').hidden = false;
+      $('summary-audio-progress-text').textContent = `Downloading audio from Google Drive (${event.percent || 0}%)…`;
+    }
+  } else if (event.type === 'history-updated') {
+    void refreshHistoryList();
   } else if (event.type === 'refine-progress') {
     const label = event.chunkCount > 1
       ? `Transcribing audio part ${Math.min(event.chunkIndex + 1, event.chunkCount)} of ${event.chunkCount} (${event.percent || 0}%)…`
@@ -1572,6 +1643,12 @@ function renderHistoryList() {
       refinedPill.textContent = 'Refined';
       meta.append(refinedPill);
     }
+    if (item.cloudSynced) {
+      const drivePill = document.createElement('span');
+      drivePill.className = 'meta-pill meta-pill-drive';
+      drivePill.textContent = 'Drive';
+      meta.append(drivePill);
+    }
     main.append(title, overview, meta);
 
     const actions = document.createElement('div');
@@ -1649,6 +1726,10 @@ function openSettings() {
   $('noise-mode').value = config.noiseMode || 'voice-focus';
   if ($('custom-vocabulary')) $('custom-vocabulary').value = config.customVocabulary || '';
   $('refine-context').checked = config.refineContext !== false;
+  if ($('drive-client-id')) $('drive-client-id').value = config.googleDriveClientId || '';
+  if ($('drive-auto-sync')) $('drive-auto-sync').checked = config.googleDriveSyncEnabled !== false;
+  if (config.driveStatus) driveStatus = { ...driveStatus, ...config.driveStatus };
+  updateDriveUI();
   const hasAnyKey = config.hasGemini || config.hasGroq || config.hasDeepgram || config.hasSoniox;
   $('remember-keys').checked = config.encryptionAvailable ? (hasAnyKey ? config.remember : true) : false;
   $('remember-keys').disabled = !config.encryptionAvailable;
@@ -1678,6 +1759,8 @@ async function saveSettings() {
     noiseMode: $('noise-mode').value || 'voice-focus',
     customVocabulary: $('custom-vocabulary')?.value || '',
     refineContext: $('refine-context').checked,
+    googleDriveClientId: $('drive-client-id')?.value.trim() || '',
+    googleDriveSyncEnabled: $('drive-auto-sync') ? $('drive-auto-sync').checked : true,
     remember: $('remember-keys').checked,
     gemini: $('gemini-key').value,
     groq: $('groq-key').value,
@@ -1769,6 +1852,27 @@ $('summary-delete-button').addEventListener('click', async () => {
     toast('Conversation removed from history.');
   } catch (error) { toast(error.message, true); }
 });
+$('download-audio-button')?.addEventListener('click', async () => {
+  if (!activeSummary?.id || downloadingAudio) return;
+  const targetId = activeSummary.id;
+  downloadingAudio = true;
+  $('download-audio-button').disabled = true;
+  $('summary-audio-progress').hidden = false;
+  $('summary-audio-progress-text').textContent = 'Downloading audio from Google Drive…';
+  try {
+    await api.downloadAudioFromDrive(targetId);
+    if (activeSummary?.id === targetId) {
+      await loadSummaryAudio(activeSummary);
+    }
+    toast('Audio downloaded from Google Drive.');
+  } catch (error) {
+    toast(error.message || 'Could not download audio from Google Drive.', true);
+  } finally {
+    downloadingAudio = false;
+    if ($('download-audio-button')) $('download-audio-button').disabled = false;
+    if ($('summary-audio-progress')) $('summary-audio-progress').hidden = true;
+  }
+});
 $('export-audio-button')?.addEventListener('click', async () => {
   if (!activeSummary?.id) return;
   try {
@@ -1784,6 +1888,53 @@ $('history-empty-import-button')?.addEventListener('click', () => $('import-audi
 $('import-audio-input')?.addEventListener('change', event => {
   const file = event.target?.files?.[0];
   if (file) void handleImportAudioFile(file);
+});
+$('history-sync-button')?.addEventListener('click', async () => {
+  try {
+    const res = await api.driveSync();
+    await refreshHistoryList();
+    toast(`Synced with Google Drive (${res.uploaded} up, ${res.downloaded} down).`);
+  } catch (error) {
+    toast(error.message || 'Google Drive sync failed.', true);
+  }
+});
+$('drive-signin-button')?.addEventListener('click', async () => {
+  const clientId = $('drive-client-id')?.value.trim() || '';
+  if (!clientId) {
+    settingsError(new Error('Enter your Google OAuth Client ID first.'));
+    return;
+  }
+  $('drive-signin-button').disabled = true;
+  try {
+    await saveSettings();
+    driveStatus = await api.driveSignIn({ clientId });
+    config = await api.settings();
+    updateDriveUI();
+    await refreshHistoryList();
+    toast('Connected to Google Drive.');
+  } catch (error) {
+    settingsError(error);
+  } finally {
+    $('drive-signin-button').disabled = false;
+  }
+});
+$('drive-sync-button')?.addEventListener('click', async () => {
+  try {
+    const res = await api.driveSync();
+    await refreshHistoryList();
+    toast(`Synced (${res.uploaded} up, ${res.downloaded} down).`);
+  } catch (error) {
+    settingsError(error);
+  }
+});
+$('drive-signout-button')?.addEventListener('click', async () => {
+  try {
+    driveStatus = await api.driveSignOut();
+    updateDriveUI();
+    toast('Disconnected from Google Drive.');
+  } catch (error) {
+    settingsError(error);
+  }
 });
 $('summary-new-button').addEventListener('click', startNewConversationFlow);
 $('history-new-button').addEventListener('click', startNewConversationFlow);
@@ -1831,6 +1982,8 @@ $('forget-button').addEventListener('click', async () => {
     resumeAfterSettings = false;
     config = await api.forgetKeys();
     refreshConfig();
+    if (config.driveStatus) driveStatus = { ...driveStatus, ...config.driveStatus };
+    updateDriveUI();
     setRecordUI('idle');
     $('settings-dialog').close();
     toast('Saved API keys removed.');
@@ -2083,6 +2236,8 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && !window.
       );
     }
     refreshConfig();
+    if (config.driveStatus) driveStatus = { ...driveStatus, ...config.driveStatus };
+    updateDriveUI();
     setRecordUI('idle');
     showView('live');
     await Promise.all([loadDevices(), refreshHistoryList()]);

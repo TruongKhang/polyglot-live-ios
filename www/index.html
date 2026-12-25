@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Polyglot Live">
   <meta name="theme-color" content="#234f42">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor://localhost; script-src 'self' capacitor://localhost; style-src 'self' capacitor://localhost; img-src 'self' data: capacitor://localhost; connect-src 'self' capacitor://localhost https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://api.groq.com wss://api.deepgram.com wss://stt-rt.soniox.com ws://127.0.0.1:* http://127.0.0.1:*; media-src 'self' blob: capacitor://localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' capacitor://localhost; script-src 'self' capacitor://localhost; style-src 'self' capacitor://localhost; img-src 'self' data: capacitor://localhost; connect-src 'self' capacitor://localhost https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://api.groq.com wss://api.deepgram.com wss://stt-rt.soniox.com https://oauth2.googleapis.com https://www.googleapis.com ws://127.0.0.1:* http://127.0.0.1:*; media-src 'self' blob: capacitor://localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Polyglot Live</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="mark.svg" type="image/svg+xml">
@@ -46,6 +46,7 @@
     <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 15v5h16v-5"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A6 6 0 0 0 6.8 8.3 4 4 0 0 0 6.5 19Z"/></symbol>
   </svg>
 
   <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
@@ -164,6 +165,7 @@
               <span class="summary-refined-badge" id="summary-refined-badge" hidden>Refined from audio</span>
             </div>
             <div class="summary-audio-actions">
+              <button id="download-audio-button" class="button secondary summary-audio-btn" type="button" hidden><svg><use href="#i-cloud"/></svg><span>Download from Drive</span></button>
               <button id="export-audio-button" class="button secondary summary-audio-btn" type="button"><svg><use href="#i-download"/></svg><span>Export audio</span></button>
               <button id="improve-audio-button" class="button primary summary-audio-btn" type="button"><svg><use href="#i-spark"/></svg><span>Improve script from audio</span></button>
             </div>
@@ -241,6 +243,7 @@
         </div>
         <div class="history-toolbar">
           <input id="history-search" type="search" placeholder="Search title, summary, transcript, or language…" aria-label="Search history">
+          <button id="history-sync-button" class="button secondary" type="button" hidden><svg><use href="#i-cloud"/></svg><span>Sync</span></button>
           <input id="import-audio-input" type="file" accept="audio/*,.wav,.m4a,.mp3,.ogg,.webm,.flac,.aac" hidden>
           <button id="import-audio-button" class="button secondary" type="button"><svg><use href="#i-upload"/></svg><span>Import audio</span></button>
           <button id="history-new-button" class="button primary" type="button"><svg><use href="#i-plus"/></svg><span>New conversation</span></button>
@@ -363,7 +366,31 @@
 
       <label class="checkbox-label"><input id="refine-context" type="checkbox"><span>Gradually refine previous captions as new context arrives</span></label>
       <label class="checkbox-label"><input id="remember-keys" type="checkbox"><span>Remember API keys with on-device encryption (iOS Keychain / AES-GCM)</span></label>
-      <p class="settings-privacy">Audio goes to your chosen speech service; recognized text goes to Google Gemini for translation. Saved conversation history stays on this device.</p>
+
+      <div class="drive-section">
+        <div class="settings-label-row">
+          <label class="settings-label" for="drive-client-id">Google Drive Sync <span>My Drive / Polyglot Live/</span></label>
+          <button id="open-google-cloud" class="key-link-button" data-key-provider="googleCloud" type="button">Google Cloud Console ↗</button>
+        </div>
+        <input id="drive-client-id" type="text" autocomplete="off" spellcheck="false" placeholder="123456-abc.apps.googleusercontent.com">
+        <details class="drive-setup-guide">
+          <summary>How to set up your free Google Drive sync (~5 min)</summary>
+          <ol>
+            <li>Create a project in Google Cloud Console and enable the <strong>Google Drive API</strong>.</li>
+            <li>In <strong>OAuth consent screen</strong>, choose External, add the <code>drive.file</code> scope, and publish to <strong>In production</strong>.</li>
+            <li>Create an <strong>iOS</strong> OAuth client ID using bundle ID <code>com.polyglotlive.ios</code> (no secret needed).</li>
+          </ol>
+        </details>
+        <label class="checkbox-label"><input id="drive-auto-sync" type="checkbox"><span>Automatically sync conversations &amp; audio to Google Drive</span></label>
+        <div id="drive-auth-status" class="drive-auth-status" role="status">Not connected</div>
+        <div class="drive-actions">
+          <button id="drive-signin-button" class="button secondary" type="button"><svg><use href="#i-cloud"/></svg><span>Sign in with Google</span></button>
+          <button id="drive-sync-button" class="button secondary" type="button" hidden><svg><use href="#i-refresh"/></svg><span>Sync now</span></button>
+          <button id="drive-signout-button" class="text-button danger" type="button" hidden>Disconnect</button>
+        </div>
+      </div>
+
+      <p class="settings-privacy">Audio goes to your chosen speech service; recognized text goes to Google Gemini for translation. Saved conversation history stays on this device and, if enabled, in your personal Google Drive folder.</p>
       <div id="settings-status" class="settings-status" role="status"></div>
       <div class="dialog-actions"><button id="forget-button" class="text-button danger" type="button">Forget keys</button><div><button id="test-button" class="button secondary" type="button">Save &amp; test</button><button class="button primary" type="submit">Save settings</button></div></div>
     </form>

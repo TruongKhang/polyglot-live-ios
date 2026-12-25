@@ -214,7 +214,7 @@ test('iPhone 13-17 portrait and landscape viewport layout, safe-areas, and dialo
       await session.click('#connection-button');
       await session.waitFor('document.getElementById("settings-dialog").open === true');
       await assertLayoutHealthy(session, `${vp.name} [Settings Dialog]`, [
-        '#close-settings', '#gemini-key', '#stt-provider', '#forget-button', '#test-button',
+        '#close-settings', '#gemini-key', '#stt-provider', '#drive-client-id', '#drive-signin-button', '#forget-button', '#test-button',
       ], { checkVertical: false });
       await session.click('#close-settings');
       await session.waitFor('document.getElementById("settings-dialog").open === false');

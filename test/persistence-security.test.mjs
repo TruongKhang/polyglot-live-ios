@@ -451,3 +451,30 @@ test('SessionAudioRecorder encodes WAV, discards short clips, and AudioStore + H
 
   await assert.rejects(() => audioStore.save('../evil', new Uint8Array(10), { mimeType: 'audio/wav' }), /Invalid conversation ID/);
 });
+
+test('EncryptedKeyStore encrypts Google Drive auth tokens without exposing plaintext or affecting API keys', async () => {
+  const kv = createKvStorageMock();
+  const store = new EncryptedKeyStore({ storage: kv, crypto: webcrypto });
+  await store.saveKeys({ gemini: 'gem-1', deepgram: '', groq: '', soniox: '' }, { remember: true });
+
+  const driveAuth = {
+    refreshToken: '1//secret-refresh-token-xyz',
+    accessToken: 'ya29.secret-access-token',
+    expiresAt: Date.now() + 3600_000,
+    email: 'owner@example.com',
+    displayName: 'Owner',
+  };
+  await store.saveDriveAuth(driveAuth);
+  const dump = kv.snapshot();
+  assert.equal(dump.includes(driveAuth.refreshToken), false);
+  assert.equal(dump.includes(driveAuth.accessToken), false);
+
+  const loaded = await store.loadDriveAuth();
+  assert.equal(loaded.refreshToken, driveAuth.refreshToken);
+  assert.equal(loaded.email, 'owner@example.com');
+  assert.equal((await store.loadKeys()).gemini, 'gem-1');
+
+  await store.clearDriveAuth();
+  assert.equal(await store.loadDriveAuth(), null);
+  assert.equal((await store.loadKeys()).gemini, 'gem-1');
+});

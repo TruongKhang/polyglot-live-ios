@@ -23,7 +23,15 @@ import { SpeechSession } from './speech.js';
 import { HistoryStore } from './history.js';
 import { AudioStore, SessionAudioRecorder } from './audio-store.js';
 import { EncryptedKeyStore } from './security.js';
+import {
+  generatePkcePair,
+  deriveIosRedirectUri,
+  buildGoogleAuthUrl,
+  exchangeAuthCode,
+  DriveSyncManager,
+} from './drive-sync.js';
 
+const DRIVE_SYNC_STORAGE_KEY = 'polyglot.drive-sync.v1';
 const MAX_IMPORT_AUDIO_BYTES = 150 * 1024 * 1024;
 const MAX_INLINE_CHUNK_BYTES = 18 * 1024 * 1024;
 
@@ -34,6 +42,7 @@ const KEY_PAGES = {
   groq: 'https://console.groq.com/keys',
   deepgram: 'https://console.deepgram.com/',
   soniox: 'https://console.soniox.com/',
+  googleCloud: 'https://console.cloud.google.com/apis/credentials',
 };
 
 class BridgeEmitter {
@@ -315,6 +324,7 @@ export function createPolyglotBridge(options = {}) {
   const windowObj = options.windowObj || (typeof window !== 'undefined' ? window : globalThis);
   const documentObj = options.documentObj || (typeof document !== 'undefined' ? document : null);
   const settingsStorage = options.settingsStorage || defaultSettingsStorage();
+  const oauthHandler = typeof options.oauthHandler === 'function' ? options.oauthHandler : null;
 
   const audioStore = options.audioStore || new AudioStore();
   const historyStore = options.historyStore || new HistoryStore({
@@ -386,12 +396,45 @@ export function createPolyglotBridge(options = {}) {
     } catch { /* ignore storage quota issues */ }
   };
 
+  const loadDriveSyncState = () => {
+    try {
+      const raw = settingsStorage.getItem(DRIVE_SYNC_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : { folders: null, pendingDeletes: {}, lastSyncAt: '' };
+    } catch {
+      return { folders: null, pendingDeletes: {}, lastSyncAt: '' };
+    }
+  };
+
+  const saveDriveSyncState = state => {
+    try {
+      settingsStorage.setItem(DRIVE_SYNC_STORAGE_KEY, JSON.stringify(state));
+    } catch { /* ignore quota issues */ }
+  };
+
+  const driveSync = options.driveSync || new DriveSyncManager({
+    historyStore,
+    audioStore,
+    loadAuth: () => keyStore.loadDriveAuth?.() ?? null,
+    saveAuth: auth => keyStore.saveDriveAuth?.(auth),
+    clearAuth: () => keyStore.clearDriveAuth?.(),
+    loadSyncState: loadDriveSyncState,
+    saveSyncState: saveDriveSyncState,
+    getClientConfig: () => ({
+      clientId: settings.googleDriveClientId,
+      clientSecret: '',
+      syncEnabled: settings.googleDriveSyncEnabled !== false,
+    }),
+    emit,
+    fetchImpl,
+  });
+
   const publicSettings = () => ({
     ...settings,
     hasGemini: Boolean(keys.gemini),
     hasDeepgram: Boolean(keys.deepgram),
     hasGroq: Boolean(keys.groq),
     hasSoniox: Boolean(keys.soniox),
+    driveStatus: driveSync.getStatus(),
     encryptionAvailable: keyStore.isEncryptionAvailable(),
     storageWarning,
     languages: LANGUAGES,
@@ -1068,20 +1111,39 @@ export function createPolyglotBridge(options = {}) {
         lastFinalizedAudio = null;
       }
       const duration = Math.max(Number(input?.duration) || 0, Number(audioMeta?.durationSec) || 0);
-      return historyStore.save({
+      const saved = await historyStore.save({
         ...input,
         id,
         duration,
         segments: hasSegments ? input.segments : [],
         audio: audioMeta,
       });
+      if (settings.googleDriveSyncEnabled !== false) {
+        void driveSync.pushConversation(saved.id);
+      }
+      return saved;
     },
 
     async getAudioUrl(id) {
       await ensureInitialized();
       if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
       const entry = await audioStore.get(id);
-      if (!entry) return null;
+      if (!entry) {
+        const record = await historyStore.get(id);
+        if (record?.cloud?.audioFileId || (record?.audio && driveSync.isConnected())) {
+          return {
+            url: '',
+            availableInCloud: true,
+            mimeType: record.audio?.mimeType || 'audio/wav',
+            ext: record.audio?.ext || 'wav',
+            sizeBytes: record.audio?.sizeBytes || 0,
+            durationSec: record.audio?.durationSec || record.duration || 0,
+            source: record.audio?.source || 'recorded',
+            originalName: record.audio?.originalName || '',
+          };
+        }
+        return null;
+      }
       if (typeof Blob === 'undefined' || typeof URL?.createObjectURL !== 'function') {
         return null;
       }
@@ -1089,6 +1151,7 @@ export function createPolyglotBridge(options = {}) {
       activeBlobUrls.add(url);
       return {
         url,
+        availableInCloud: false,
         mimeType: entry.meta.mimeType,
         ext: entry.meta.ext,
         sizeBytes: entry.meta.sizeBytes,
@@ -1118,7 +1181,11 @@ export function createPolyglotBridge(options = {}) {
       if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
       const record = await historyStore.get(id);
       if (!record) throw new Error('Conversation not found.');
-      const entry = await audioStore.get(id);
+      let entry = await audioStore.get(id);
+      if (!entry && record.cloud?.audioFileId) {
+        await driveSync.ensureLocalAudio(id);
+        entry = await audioStore.get(id);
+      }
       if (!entry) throw new Error('No saved audio found for this conversation.');
       const safeTitle = String(record.title || 'Polyglot')
         .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
@@ -1174,7 +1241,11 @@ export function createPolyglotBridge(options = {}) {
       if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
       const record = await historyStore.get(id);
       if (!record) throw new Error('Conversation not found.');
-      const entry = await audioStore.get(id);
+      let entry = await audioStore.get(id);
+      if (!entry && record.cloud?.audioFileId) {
+        await driveSync.ensureLocalAudio(id);
+        entry = await audioStore.get(id);
+      }
       if (!entry) throw new Error('No saved audio found for this conversation.');
 
       const chunks = Array.isArray(input?.chunks) && input.chunks.length > 0
@@ -1212,12 +1283,16 @@ export function createPolyglotBridge(options = {}) {
       });
 
       const maxSegEnd = result.segments.reduce((m, s) => Math.max(m, s.end || 0), 0);
-      return historyStore.updateSegments(id, result.segments, {
+      const updated = await historyStore.updateSegments(id, result.segments, {
         source,
         target,
         duration: Math.max(record.duration || 0, entry.meta.durationSec || 0, maxSegEnd),
         summaryLevel: settings.summaryLevel || DEFAULT_SUMMARY_LEVEL,
       });
+      if (updated && settings.googleDriveSyncEnabled !== false) {
+        void driveSync.pushConversation(updated.id);
+      }
+      return updated;
     },
 
     async importAudio(input) {
@@ -1288,7 +1363,7 @@ export function createPolyglotBridge(options = {}) {
         const now = new Date().toISOString();
         const maxSegEnd = result.segments.reduce((m, s) => Math.max(m, s.end || 0), 0);
         const baseTitle = originalName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 120) || 'Imported audio';
-        return historyStore.save({
+        const saved = await historyStore.save({
           id,
           title: baseTitle,
           createdAt: now,
@@ -1302,6 +1377,10 @@ export function createPolyglotBridge(options = {}) {
           audioRefinedAt: now,
           summary: { status: 'pending', level: settings.summaryLevel || DEFAULT_SUMMARY_LEVEL },
         });
+        if (settings.googleDriveSyncEnabled !== false) {
+          void driveSync.pushConversation(saved.id);
+        }
+        return saved;
       } catch (error) {
         await audioStore.delete(id).catch(() => {});
         throw error;
@@ -1340,7 +1419,11 @@ export function createPolyglotBridge(options = {}) {
           key: keys.gemini,
           fetchImpl,
         });
-        return (await historyStore.updateSummary(id, summary)) || { ...record, summary };
+        const updated = (await historyStore.updateSummary(id, summary)) || { ...record, summary };
+        if (settings.googleDriveSyncEnabled !== false) {
+          void driveSync.pushConversation(id);
+        }
+        return updated;
       } catch (error) {
         const failedVariant = {
           level,
@@ -1354,8 +1437,83 @@ export function createPolyglotBridge(options = {}) {
     async deleteHistory(id) {
       await ensureInitialized();
       if (typeof id !== 'string' || !id) throw new Error('Invalid conversation ID.');
+      const existing = await historyStore.get(id);
       await historyStore.delete(id);
+      if (existing) {
+        void driveSync.queueDelete(id, existing.cloud);
+      }
       return historyStore.list();
+    },
+
+    async driveStatus() {
+      await ensureInitialized();
+      await driveSync.ensureHydrated();
+      return driveSync.getStatus();
+    },
+
+    async driveSignIn(input = {}) {
+      await ensureInitialized();
+      const clientId = typeof input?.clientId === 'string' && input.clientId.trim()
+        ? input.clientId.trim()
+        : settings.googleDriveClientId;
+      if (!clientId) {
+        throw new Error('Enter your Google OAuth Client ID first.');
+      }
+      settings.googleDriveClientId = clientId;
+      persistNonSecretSettings();
+
+      let tokens;
+      if (oauthHandler) {
+        tokens = await oauthHandler({ clientId, fetchImpl });
+      } else if (nativePlugin && typeof nativePlugin.startOAuthSession === 'function') {
+        const { scheme, redirectUri } = deriveIosRedirectUri(clientId);
+        const pkce = await generatePkcePair();
+        const authUrl = buildGoogleAuthUrl({
+          clientId,
+          redirectUri,
+          codeChallenge: pkce.challenge,
+          state: pkce.state,
+        });
+        const res = await nativePlugin.startOAuthSession({ url: authUrl, callbackScheme: scheme });
+        const callbackUrl = new URL(res?.callbackUrl || '');
+        const errorParam = callbackUrl.searchParams.get('error');
+        if (errorParam) throw new Error(`Google sign-in was cancelled (${errorParam}).`);
+        const code = callbackUrl.searchParams.get('code');
+        const state = callbackUrl.searchParams.get('state');
+        if (!code || state !== pkce.state) throw new Error('Invalid OAuth callback state.');
+        tokens = await exchangeAuthCode({
+          code,
+          clientId,
+          codeVerifier: pkce.verifier,
+          redirectUri,
+          fetchImpl,
+        });
+      } else {
+        throw new Error('Google Drive sign-in requires the Polyglot Live iOS app.');
+      }
+
+      const status = await driveSync.connectWithTokens(tokens);
+      try {
+        await driveSync.syncNow();
+      } catch { /* status carries error */ }
+      return { ...status, ...driveSync.getStatus() };
+    },
+
+    async driveSignOut() {
+      await ensureInitialized();
+      return driveSync.disconnect();
+    },
+
+    async driveSync() {
+      await ensureInitialized();
+      return driveSync.syncNow();
+    },
+
+    async downloadAudioFromDrive(id) {
+      await ensureInitialized();
+      if (typeof id !== 'string' || !/^conv-[a-z0-9-]{1,64}$/i.test(id)) throw new Error('Invalid conversation ID.');
+      await driveSync.ensureLocalAudio(id);
+      return api.getAudioUrl(id);
     },
 
     onEvent(callback) {

@@ -125,6 +125,7 @@ This document transfers full context from the Windows planning/implementation se
    - **History search** (title, summary, transcript, language) & **delete**.
    - **Export** (TXT / SRT / JSON) via iOS Share Sheet.
    - **Audio recording, playback, export, import & offline refinement:** verify `#summary-audio-bar` playback and Export audio on Summary (via iOS Share Sheet), test **Improve script from audio** to re-transcribe with full context and refresh summary, and test **Import audio** from History with an M4A/WAV file.
+   - **Google Drive Sync (optional):** see `docs/GOOGLE_DRIVE_SETUP.md`; enter the iOS OAuth Client ID (`com.polyglotlive.ios`), tap **Sign in with Google** (`ASWebAuthenticationSession`), verify `My Drive / Polyglot Live/` folder creation, confirm transcripts sync automatically and audio downloads on demand.
 
 ## 6. Suggested First Prompt for MacBook Antigravity
 > Read `docs/HANDOFF.md` and `AGENTS.md`. Help me verify the macOS toolchain, sync Capacitor 7, fix any Xcode/Swift build issues, and install Polyglot Live onto my iPhone using my free Apple ID (Personal Team).

@@ -93,11 +93,11 @@ test('language constants, BCP-47/ISO-639-1 helpers, and settings normalization',
   assert.deepEqual(Object.keys(STT_PROVIDERS), ['gemini-live', 'gemini-live-translate', 'gemini', 'groq', 'deepgram', 'soniox']);
 
   assert.deepEqual(normalizeSettings({ source: '__proto__', target: '__proto__', sttProvider: 'bad', model: 'https://evil', liveInterval: 1, noiseMode: 'invalid' }), {
-    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true, summaryLevel: 'standard',
+    source: 'auto', target: 'en', sttProvider: 'gemini-live', model: DEFAULT_GEMINI_MODEL, polishModel: DEFAULT_POLISH_MODEL, liveInterval: 1500, noiseMode: 'voice-focus', customVocabulary: '', remember: true, refineContext: true, summaryLevel: 'standard', googleDriveClientId: '', googleDriveSyncEnabled: true,
   });
   const valid = normalizeSettings({ source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: '0', noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed' });
   assert.deepEqual(valid, {
-    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed',
+    source: 'ko', target: 'en', sttProvider: 'groq', model: 'gemini-3.6-flash', polishModel: '', liveInterval: 0, noiseMode: 'raw-dialogue', customVocabulary: 'Kubernetes, 번호판', remember: false, refineContext: false, summaryLevel: 'detailed', googleDriveClientId: '', googleDriveSyncEnabled: true,
   });
   assert.equal(normalizeSettings({ sttProvider: 'gemini-live-translate' }).sttProvider, 'gemini-live-translate');
   assert.equal(normalizeSettings({ sttProvider: 'soniox' }).sttProvider, 'soniox');

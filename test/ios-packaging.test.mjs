@@ -111,6 +111,7 @@ test('ios/App Xcode project, SPM package, Info.plist, Swift plugin, Storyboards,
     'shareFile',
     'openExternal',
     'setIdleTimerDisabled',
+    'startOAuthSession',
   ]) {
     assert.match(pluginSwift, new RegExp(`CAPPluginMethod\\(name:\\s*"${method}"`), `missing CAPPluginMethod ${method}`);
     assert.match(pluginSwift, new RegExp(`@objc\\s+func\\s+${method}\\(`), `missing @objc func ${method}`);
@@ -127,6 +128,8 @@ test('ios/App Xcode project, SPM package, Info.plist, Swift plugin, Storyboards,
   assert.match(pluginSwift, /UIActivityViewController/);
   assert.match(pluginSwift, /popoverPresentationController/);
   assert.match(pluginSwift, /isIdleTimerDisabled/);
+  assert.match(pluginSwift, /import\s+AuthenticationServices/);
+  assert.match(pluginSwift, /ASWebAuthenticationSession/);
 
   // project.pbxproj integrity: UUIDs, build phases, SPM ref, deployment target 15.0
   const pbx = readText('ios/App/App.xcodeproj/project.pbxproj');

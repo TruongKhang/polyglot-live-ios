@@ -552,6 +552,9 @@ function normalizeSettings(input = {}) {
   const customVocabulary = typeof input.customVocabulary === 'string'
     ? input.customVocabulary.replace(/\0/g, '').slice(0, 16000)
     : '';
+  const googleDriveClientId = typeof input.googleDriveClientId === 'string'
+    ? input.googleDriveClientId.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 256)
+    : '';
   return {
     source: input.source === 'auto' || Object.hasOwn(LANGUAGES, input.source) ? input.source : 'auto',
     target: Object.hasOwn(LANGUAGES, input.target) ? input.target : 'en',
@@ -564,6 +567,8 @@ function normalizeSettings(input = {}) {
     remember: input.remember !== false,
     refineContext: input.refineContext !== false,
     summaryLevel: normalizeSummaryLevel(input.summaryLevel),
+    googleDriveClientId,
+    googleDriveSyncEnabled: input.googleDriveSyncEnabled !== false,
   };
 }
 
