@@ -1,3 +1,5 @@
+> **Moved to Monorepo:** Polyglot Live iOS is now maintained in **[TruongKhang/polyglot-live](https://github.com/TruongKhang/polyglot-live)** under [`apps/ios/`](https://github.com/TruongKhang/polyglot-live/tree/main/apps/ios). This repository is archived read-only for historical reference.
+
 <div align="center">
   <img src="www/mark.svg" width="80" height="80" alt="Polyglot Live Logo" />
 
